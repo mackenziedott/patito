@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     cast,
+    overload,
 )
 
 import polars as pl
@@ -34,8 +36,12 @@ except ImportError:
     _PANDAS_AVAILABLE = False
 
 if TYPE_CHECKING:
+    from polars._typing import EngineType
+
     from patito import Model
 
+ValidationMode = Literal["full", "schema_only", "deferred"]
+_ErrorEntry = Callable[[Sequence[pl.DataFrame]], list[ErrorWrapper]]
 
 VALID_POLARS_TYPES = {
     "enum": {pl.Categorical},
@@ -59,20 +65,39 @@ _LF_EXPLODE_KWARGS: dict[str, Any] = (
     if "empty_as_null" in inspect.signature(pl.LazyFrame.explode).parameters
     else {}
 )
-_SERIES_EXPLODE_KWARGS: dict[str, Any] = (
+_EXPR_EXPLODE_KWARGS: dict[str, Any] = (
     {"empty_as_null": False}
-    if "empty_as_null" in inspect.signature(pl.Series.explode).parameters
+    if "empty_as_null" in inspect.signature(pl.Expr.explode).parameters
     else {}
 )
 
 
-def _transform_df(dataframe: pl.DataFrame, schema: type[Model]) -> pl.DataFrame:
+def _static_error(error: ErrorWrapper) -> _ErrorEntry:
+    """Wrap an already-resolved validation error as a plan entry."""
+
+    def _resolve(_results: Sequence[pl.DataFrame]) -> list[ErrorWrapper]:
+        return [error]
+
+    return _resolve
+
+
+@overload
+def _transform_df(dataframe: pl.LazyFrame, schema: type[Model]) -> pl.LazyFrame: ...
+
+
+@overload
+def _transform_df(dataframe: pl.DataFrame, schema: type[Model]) -> pl.DataFrame: ...
+
+
+def _transform_df(
+    dataframe: pl.DataFrame | pl.LazyFrame, schema: type[Model]
+) -> pl.DataFrame | pl.LazyFrame:
     """Transform any properties of the dataframe according to the model.
 
     Currently only supports using AliasGenerator to transform column names to match a model.
 
     Args:
-        dataframe: Polars DataFrame to be validated.
+        dataframe: Polars DataFrame or LazyFrame to be validated.
         schema: Patito model which specifies how the dataframe should be structured.
 
     """
@@ -86,309 +111,462 @@ def _transform_df(dataframe: pl.DataFrame, schema: type[Model]) -> pl.DataFrame:
         else:  # alias_gen is a function
             alias_func = alias_gen
 
-        new_cols: list[str] = [
-            alias_func(field_name) for field_name in dataframe.columns
-        ]  # type: ignore
-        dataframe.columns = new_cols
+        orig_cols = (
+            dataframe.collect_schema().names()
+            if isinstance(dataframe, pl.LazyFrame)
+            else list(dataframe.columns)
+        )
+        new_cols: list[str] = [alias_func(field_name) for field_name in orig_cols]  # type: ignore
+        if orig_cols != new_cols:
+            dataframe = dataframe.rename(dict(zip(orig_cols, new_cols)))
     return dataframe
 
 
-def _find_errors(  # noqa: C901
-    dataframe: pl.DataFrame,
+def _extract_enum_values(
+    props: dict[str, Any], schema: type[Model]
+) -> list[Any] | None:
+    """Extract permitted enum values from a field's JSON schema properties."""
+    if "enum" in props:
+        return cast(list[Any], props["enum"])
+    if "items" in props and "enum" in props["items"]:
+        return _extract_enum_values(props["items"], schema)
+    for item in props.get("anyOf", []):
+        if "enum" in item:
+            return _extract_enum_values(item, schema)
+        if "$ref" in item:
+            defs = schema.model_schema.get("$defs", {})
+            ref_key = item["$ref"]
+            ref_props = (
+                defs[ref_key]
+                if ref_key in defs
+                else schema.model_json_schema()["$defs"][ref_key]
+            )
+            return _extract_enum_values(ref_props, schema)
+    return None
+
+
+def _build_enum_expr(
+    column_name: str,
+    polars_type: pl.DataType,
+    enum_values: list[Any],
     schema: type[Model],
+) -> pl.Expr:
+    """Build a lazy aggregation expression yielding unique impermissible values."""
+    allowed_non_null = [v for v in enum_values if v is not None]
+    allow_null = column_name in schema.nullable_columns
+    if isinstance(polars_type, pl.List):
+        annotation = schema.model_fields[column_name].annotation
+        list_type = unwrap_optional(annotation)
+        list_args = get_args(list_type)
+        if list_args and is_optional(list_args[0]):
+            allow_null = True
+        col_expr = pl.col(column_name)
+        filtered = col_expr.filter(col_expr.is_null() | (col_expr.list.len() > 0))
+        value_expr = filtered.explode(**_EXPR_EXPLODE_KWARGS)
+        cmp_expr = (
+            value_expr.cast(pl.String)
+            if isinstance(polars_type.inner, (pl.Enum, pl.Categorical))
+            else value_expr
+        )
+    else:
+        value_expr = pl.col(column_name)
+        cmp_expr = (
+            value_expr.cast(pl.String)
+            if isinstance(polars_type, (pl.Enum, pl.Categorical))
+            else value_expr
+        )
+
+    if allow_null:
+        bad_mask = ~cmp_expr.is_in(allowed_non_null) & value_expr.is_not_null()
+    else:
+        bad_mask = ~cmp_expr.is_in(allowed_non_null) | value_expr.is_null()
+    return value_expr.filter(bad_mask).unique().implode()
+
+
+def _build_bound_checks(
+    column_name: str, column_properties: dict[str, Any]
+) -> list[pl.Expr]:
+    """Build boolean bound-check expressions from JSON schema properties."""
+    col = pl.col(column_name)
+    filters: dict[str, Callable[[Any], pl.Expr]] = {
+        "maximum": lambda v, col=col: col <= v,
+        "exclusiveMaximum": lambda v, col=col: col < v,
+        "minimum": lambda v, col=col: col >= v,
+        "exclusiveMinimum": lambda v, col=col: col > v,
+        "multipleOf": lambda v, col=col: (col == 0) | ((col % v) == 0),
+        "const": lambda v, col=col: col == v,
+        "pattern": lambda v, col=col: col.str.contains(v),
+        "minLength": lambda v, col=col: col.str.len_chars() >= v,
+        "maxLength": lambda v, col=col: col.str.len_chars() <= v,
+    }
+    if "anyOf" in column_properties:
+        checks = [
+            check(x[key])
+            for key, check in filters.items()
+            for x in column_properties["anyOf"]
+            if key in x
+        ]
+    else:
+        checks = []
+    checks += [
+        check(column_properties[key])
+        for key, check in filters.items()
+        if key in column_properties
+    ]
+    return checks
+
+
+def _build_validation_entries(  # noqa: C901
+    frame_schema: pl.Schema,
+    schema: type[Model],
+    lf: pl.LazyFrame | None,
+    plans: list[pl.LazyFrame],
     columns: Sequence[str] | None = None,
     allow_missing_columns: bool = False,
     allow_superfluous_columns: bool = False,
-) -> list[ErrorWrapper]:
-    """Validate the given dataframe.
-
-    Args:
-        dataframe: Polars DataFrame to be validated.
-        schema: Patito model which specifies how the dataframe should be structured.
-        columns: If specified, only validate the given columns. Missing columns will
-            check if any specified columns are missing from the inputted dataframe,
-            and superfluous columns will check if any columns not specified in the
-            schema are present in the columns list.
-        allow_missing_columns: If True, missing columns will not be considered an error.
-        allow_superfluous_columns: If True, additional columns will not be considered an error.
-
-    Returns:
-        A list of patito.exception.ErrorWrapper instances. The specific validation
-        error can be retrieved from the "exc" attribute on each error wrapper instance.
-
-        MissingColumnsError: If there are any missing columns.
-        SuperfluousColumnsError: If there are additional, non-specified columns.
-        MissingValuesError: If there are nulls in a non-optional column.
-        ColumnDTypeError: If any column has the wrong dtype.
-        NotImplementedError: If validation has not been implement for the given
-            type.
-
-    """
-    errors: list[ErrorWrapper] = []
+    loc_prefix: str = "",
+) -> list[_ErrorEntry]:
+    """Collect schema errors immediately and optionally register lazy data check plans."""
+    entries: list[_ErrorEntry] = []
     schema_subset = columns or schema.columns
-    column_subset = columns or dataframe.columns
+    frame_names = frame_schema.names()
+    column_subset = columns or frame_names
+    frame_name_set = set(frame_names)
+    column_subset_set = set(column_subset)
+    schema_column_set = set(schema.columns)
+
     if not allow_missing_columns:
-        # Check if any columns are missing
-        for missing_column in set(schema_subset) - set(dataframe.columns):
+        for missing_column in schema_subset:
+            if missing_column in frame_name_set:
+                continue
             col_info = schema.column_infos.get(missing_column)
             if col_info is not None and col_info.allow_missing:
                 continue
-
-            errors.append(
-                ErrorWrapper(
-                    MissingColumnsError("Missing column"),
-                    loc=missing_column,
+            entries.append(
+                _static_error(
+                    ErrorWrapper(
+                        MissingColumnsError("Missing column"),
+                        loc=f"{loc_prefix}{missing_column}",
+                    )
                 )
             )
 
     if not (allow_superfluous_columns or schema.model_config.get("extra") == "allow"):
-        # Check if any additional columns are included
-        for superfluous_column in set(column_subset) - set(schema.columns):
-            errors.append(
-                ErrorWrapper(
-                    SuperfluousColumnsError("Superfluous column"),
-                    loc=superfluous_column,
+        for superfluous_column in column_subset:
+            if superfluous_column in schema_column_set:
+                continue
+            entries.append(
+                _static_error(
+                    ErrorWrapper(
+                        SuperfluousColumnsError("Superfluous column"),
+                        loc=f"{loc_prefix}{superfluous_column}",
+                    )
                 )
             )
 
-    # Check if any non-optional columns have null values
-    for column in schema.non_nullable_columns.intersection(column_subset):
-        num_missing_values = dataframe.get_column(name=column).null_count()
-        if num_missing_values:
-            errors.append(
-                ErrorWrapper(
-                    MissingValuesError(
-                        f"{num_missing_values} missing "
-                        f"{'value' if num_missing_values == 1 else 'values'}"
-                    ),
-                    loc=column,
-                )
-            )
-
-    for column, dtype in schema.dtypes.items():
-        if column not in column_subset:
-            continue
-        if not isinstance(dtype, pl.List):
-            continue
-
-        annotation = schema.model_fields[column].annotation  # type: ignore[unreachable]
-
-        # Retrieve the annotation of the list itself,
-        # dewrapping any potential Optional[...]
-        list_type = unwrap_optional(annotation)
-
-        # Check if the list items themselves should be considered nullable
-        item_type = get_args(list_type)[0]
-        if is_optional(item_type):
-            continue
-
-        num_missing_values = (
-            dataframe.lazy()
-            .select(column)
-            # Remove those rows that do not contain lists at all
-            .filter(pl.col(column).is_not_null())
-            # Remove empty lists
-            .filter(pl.col(column).list.len() > 0)
-            # Convert lists of N items to N individual rows
-            .explode(column, **_LF_EXPLODE_KWARGS)
-            # Calculate how many nulls are present in lists
-            .filter(pl.col(column).is_null())
-            .collect()
-            .height
-        )
-        if num_missing_values != 0:
-            errors.append(
-                ErrorWrapper(
-                    MissingValuesError(
-                        f"{num_missing_values} missing "
-                        f"{'value' if num_missing_values == 1 else 'values'} "
-                        f"in lists"
-                    ),
-                    loc=column,
-                )
-            )
-
-    # Check if any column has a wrong dtype
+    # Phase 1: determine dtype errors and invalid columns up front so Phase 2
+    # never executes incompatible expressions or unnests non-struct columns.
     valid_dtypes = schema.valid_dtypes
-    dataframe_datatypes = dict(zip(dataframe.columns, dataframe.dtypes))
-    for column_name, column_properties in schema._schema_properties().items():
-        # We rename to _tmp here to avoid overwriting the dataframe during filters below
-        # TODO! Really we should be passing *Series* around rather than the entire dataframe
-        dataframe_tmp = dataframe
-        column_info = schema.column_infos[column_name]
-        if column_name not in dataframe_tmp.columns or column_name not in column_subset:
+    model_dtypes = schema.dtypes
+    schema_properties = schema._schema_properties()
+    invalid_dtype_columns: set[str] = set()
+    dtype_errors: dict[str, ErrorWrapper] = {}
+
+    for column_name in schema_properties:
+        if column_name not in frame_name_set or column_name not in column_subset_set:
             continue
-
-        polars_type = dataframe_datatypes[column_name]
-        if polars_type not in [
-            pl.Struct,
-            pl.List(pl.Struct),
-        ]:  # defer struct validation for recursive call to _find_errors later
-            if polars_type not in valid_dtypes[column_name]:
-                errors.append(
-                    ErrorWrapper(
-                        ColumnDTypeError(
-                            f"Polars dtype {polars_type} does not match model field type."
-                        ),
-                        loc=column_name,
-                    )
+        polars_type = frame_schema[column_name]
+        expected_dtype = model_dtypes[column_name]
+        if expected_dtype == pl.Struct:
+            if not isinstance(polars_type, pl.Struct):
+                invalid_dtype_columns.add(column_name)
+                dtype_errors[column_name] = ErrorWrapper(
+                    ColumnDTypeError(
+                        f"Polars dtype {polars_type} does not match model field type."
+                    ),
+                    loc=f"{loc_prefix}{column_name}",
                 )
-
-        # Test for when only specific values are accepted
-        e = _find_enum_errors(
-            df=dataframe_tmp,
-            column_name=column_name,
-            props=column_properties,
-            schema=schema,
-        )
-        if e is not None:
-            errors.append(e)
-
-        if column_info.unique:
-            # Coalescing to 0 in the case of dataframe of height 0
-            num_duplicated = dataframe_tmp[column_name].is_duplicated().sum() or 0
-            if num_duplicated > 0:
-                errors.append(
-                    ErrorWrapper(
-                        RowValueError(f"{num_duplicated} rows with duplicated values."),
-                        loc=column_name,
-                    )
+        elif expected_dtype == pl.List(pl.Struct):
+            if not (
+                isinstance(polars_type, pl.List)
+                and isinstance(polars_type.inner, pl.Struct)
+            ):
+                invalid_dtype_columns.add(column_name)
+                dtype_errors[column_name] = ErrorWrapper(
+                    ColumnDTypeError(
+                        f"Polars dtype {polars_type} does not match model field type."
+                    ),
+                    loc=f"{loc_prefix}{column_name}",
                 )
-
-        # Intercept struct columns, and process errors separately
-        if schema.dtypes[column_name] == pl.Struct:
-            nested_schema = schema.model_fields[column_name].annotation
-            assert nested_schema is not None
-            # Additional unpack required if structs column is optional
-            if is_optional(nested_schema):
-                nested_schema = unwrap_optional(nested_schema)
-
-                # An optional struct means that we allow the struct entry to be
-                # null. It is the inner model that is responsible for determining
-                # whether its fields are optional or not. Since the struct is optional,
-                # we need to filter out any null rows as the inner model may disallow
-                # nulls on a particular field
-
-                # NB As of Polars 1.1, struct_col.is_null() cannot return True
-                # The following code has been added to accomodate this
-
-                struct_fields = dataframe_tmp[column_name].struct.fields
-                col_struct = pl.col(column_name).struct
-                only_non_null_expr = ~pl.all_horizontal(
-                    [col_struct.field(name).is_null() for name in struct_fields]
-                )
-                dataframe_tmp = dataframe_tmp.filter(only_non_null_expr)
-                if dataframe_tmp.is_empty():
-                    continue
-
-            struct_errors = _find_errors(
-                dataframe=dataframe_tmp.select(column_name).unnest(column_name),
-                schema=nested_schema,
+        elif polars_type not in valid_dtypes[column_name]:
+            invalid_dtype_columns.add(column_name)
+            dtype_errors[column_name] = ErrorWrapper(
+                ColumnDTypeError(
+                    f"Polars dtype {polars_type} does not match model field type."
+                ),
+                loc=f"{loc_prefix}{column_name}",
             )
 
-            # Format nested errors
-            for error in struct_errors:
-                error._loc = f"{column_name}.{error._loc}"
+    scalar_exprs: list[pl.Expr] = []
+    scalar_plan_idx: int | None = None
 
-            errors.extend(struct_errors)
+    def _add_scalar(expr: pl.Expr) -> str:
+        alias = f"__pt_{len(scalar_exprs)}"
+        scalar_exprs.append(expr.alias(alias))
+        return alias
 
-            # No need to do any more checks
+    def _scalar_value(results: Sequence[pl.DataFrame], alias: str) -> Any:
+        assert scalar_plan_idx is not None
+        return results[scalar_plan_idx].item(0, alias)
+
+    # Check non-nullable columns for nulls (Phase 2 only)
+    if lf is not None:
+        for column in schema.non_nullable_columns.intersection(column_subset_set):
+            if column not in frame_name_set:
+                continue
+            null_alias = _add_scalar(pl.col(column).null_count())
+            loc = f"{loc_prefix}{column}"
+
+            def _decode_nulls(
+                results: Sequence[pl.DataFrame],
+                alias: str = null_alias,
+                err_loc: str = loc,
+            ) -> list[ErrorWrapper]:
+                num_missing = int(_scalar_value(results, alias) or 0)
+                if num_missing:
+                    return [
+                        ErrorWrapper(
+                            MissingValuesError(
+                                f"{num_missing} missing "
+                                f"{'value' if num_missing == 1 else 'values'}"
+                            ),
+                            loc=err_loc,
+                        )
+                    ]
+                return []
+
+            entries.append(_decode_nulls)
+
+        # Check non-nullable list items for nulls (Phase 2 only)
+        for column, dtype in model_dtypes.items():
+            if (
+                column not in column_subset_set
+                or column not in frame_name_set
+                or column in invalid_dtype_columns
+                or not isinstance(dtype, pl.List)
+            ):
+                continue
+
+            annotation = schema.model_fields[column].annotation
+            list_type = unwrap_optional(annotation)
+            item_type = get_args(list_type)[0]
+            if is_optional(item_type):
+                continue
+
+            list_null_alias = _add_scalar(
+                pl.col(column)
+                .drop_nulls()
+                .list.eval(pl.element().is_null())
+                .list.sum()
+                .sum()
+            )
+            loc = f"{loc_prefix}{column}"
+
+            def _decode_list_nulls(
+                results: Sequence[pl.DataFrame],
+                alias: str = list_null_alias,
+                err_loc: str = loc,
+            ) -> list[ErrorWrapper]:
+                num_missing = int(_scalar_value(results, alias) or 0)
+                if num_missing:
+                    return [
+                        ErrorWrapper(
+                            MissingValuesError(
+                                f"{num_missing} missing "
+                                f"{'value' if num_missing == 1 else 'values'} in lists"
+                            ),
+                            loc=err_loc,
+                        )
+                    ]
+                return []
+
+            entries.append(_decode_list_nulls)
+
+    # Per-column checks in exact model schema property order
+    for column_name, column_properties in schema_properties.items():
+        if column_name not in frame_name_set or column_name not in column_subset_set:
             continue
 
-        # Intercept list of structs columns, and process errors separately
-        elif schema.dtypes[column_name] == pl.List(pl.Struct):
+        loc = f"{loc_prefix}{column_name}"
+        polars_type = frame_schema[column_name]
+        expected_dtype = model_dtypes[column_name]
+        column_info = schema.column_infos[column_name]
+
+        if column_name in dtype_errors:
+            entries.append(_static_error(dtype_errors[column_name]))
+
+        # Enum / Literal check (Phase 2 only; skipped when column dtype is invalid)
+        if lf is not None and column_name not in invalid_dtype_columns:
+            enum_values = _extract_enum_values(column_properties, schema)
+            if enum_values is not None:
+                enum_alias = _add_scalar(
+                    _build_enum_expr(column_name, polars_type, enum_values, schema)
+                )
+
+                def _decode_enum(
+                    results: Sequence[pl.DataFrame],
+                    alias: str = enum_alias,
+                    err_loc: str = loc,
+                ) -> list[ErrorWrapper]:
+                    raw = _scalar_value(results, alias)
+                    values = raw.to_list() if isinstance(raw, pl.Series) else list(raw)
+                    impermissible = set(values)
+                    if impermissible:
+                        return [
+                            ErrorWrapper(
+                                RowValueError(
+                                    f"Rows with invalid values: {impermissible}."
+                                ),
+                                loc=err_loc,
+                            )
+                        ]
+                    return []
+
+                entries.append(_decode_enum)
+
+        # Uniqueness check (Phase 2 only)
+        if lf is not None and column_info.unique:
+            dup_alias = _add_scalar(
+                pl.col(column_name).is_duplicated().sum().fill_null(0)
+            )
+
+            def _decode_unique(
+                results: Sequence[pl.DataFrame],
+                alias: str = dup_alias,
+                err_loc: str = loc,
+            ) -> list[ErrorWrapper]:
+                num_duplicated = int(_scalar_value(results, alias) or 0)
+                if num_duplicated > 0:
+                    return [
+                        ErrorWrapper(
+                            RowValueError(
+                                f"{num_duplicated} rows with duplicated values."
+                            ),
+                            loc=err_loc,
+                        )
+                    ]
+                return []
+
+            entries.append(_decode_unique)
+
+        # Intercept struct columns and recurse
+        if expected_dtype == pl.Struct:
+            if column_name in invalid_dtype_columns:
+                continue
+            assert isinstance(polars_type, pl.Struct)
+            nested_annotation = schema.model_fields[column_name].annotation
+            assert nested_annotation is not None
+            is_opt_struct = is_optional(nested_annotation)
+            nested_schema = (
+                unwrap_optional(nested_annotation)
+                if is_opt_struct
+                else nested_annotation
+            )
+            inner_schema = pl.Schema({f.name: f.dtype for f in polars_type.fields})
+            sub_lf: pl.LazyFrame | None = None
+            if lf is not None:
+                sub_lf = (
+                    lf.filter(pl.col(column_name).is_not_null())
+                    if is_opt_struct
+                    else lf
+                )
+                sub_lf = sub_lf.select(column_name).unnest(column_name)
+            entries.extend(
+                _build_validation_entries(
+                    frame_schema=inner_schema,
+                    schema=nested_schema,
+                    lf=sub_lf,
+                    plans=plans,
+                    loc_prefix=f"{loc}.",
+                )
+            )
+            continue
+
+        # Intercept list-of-struct columns and recurse
+        elif expected_dtype == pl.List(pl.Struct):
+            if column_name in invalid_dtype_columns:
+                continue
+            assert isinstance(polars_type, pl.List) and isinstance(
+                polars_type.inner, pl.Struct
+            )
             list_annotation = schema.model_fields[column_name].annotation
             assert list_annotation is not None
-
-            # Handle Optional[list[pl.Struct]]
-            if is_optional(list_annotation):
+            is_opt_list = is_optional(list_annotation)
+            if is_opt_list:
                 list_annotation = unwrap_optional(list_annotation)
-
-                dataframe_tmp = dataframe_tmp.filter(pl.col(column_name).is_not_null())
-                if dataframe_tmp.is_empty():
-                    continue
-
-            # Unpack list schema
-            nested_schema = list_annotation.__args__[0]
-
-            dataframe_tmp = (
-                dataframe_tmp.select(column_name)
-                .filter(pl.col(column_name).list.len() > 0)
-                .explode(column_name, **_LF_EXPLODE_KWARGS)
-                .unnest(column_name)
+            nested_annotation = list_annotation.__args__[0]
+            is_opt_item = is_optional(nested_annotation)
+            nested_schema = (
+                unwrap_optional(nested_annotation) if is_opt_item else nested_annotation
             )
-
-            # Handle list[Optional[pl.Struct]]
-            if is_optional(nested_schema):
-                nested_schema = unwrap_optional(nested_schema)
-
-                dataframe_tmp = dataframe_tmp.filter(
-                    ~pl.all_horizontal(pl.all().is_null())
+            inner_schema = pl.Schema(
+                {f.name: f.dtype for f in polars_type.inner.fields}
+            )
+            sub_lf = None
+            if lf is not None:
+                sub_lf = (
+                    lf.filter(pl.col(column_name).is_not_null()) if is_opt_list else lf
                 )
-                if dataframe_tmp.is_empty():
-                    continue
-
-            list_struct_errors = _find_errors(
-                dataframe=dataframe_tmp,
-                schema=nested_schema,
+                sub_lf = (
+                    sub_lf.select(column_name)
+                    .filter(pl.col(column_name).list.len() > 0)
+                    .explode(column_name, **_LF_EXPLODE_KWARGS)
+                )
+                if is_opt_item:
+                    sub_lf = sub_lf.filter(pl.col(column_name).is_not_null())
+                sub_lf = sub_lf.unnest(column_name)
+            entries.extend(
+                _build_validation_entries(
+                    frame_schema=inner_schema,
+                    schema=nested_schema,
+                    lf=sub_lf,
+                    plans=plans,
+                    loc_prefix=f"{loc}.",
+                )
             )
-
-            # Format nested errors
-            for error in list_struct_errors:
-                error._loc = f"{column_name}.{error._loc}"
-
-            errors.extend(list_struct_errors)
-
-            # No need to do any more checks
             continue
 
-        # Check for bounded value fields
-        col = pl.col(column_name)
-        filters = {
-            "maximum": lambda v, col=col: col <= v,
-            "exclusiveMaximum": lambda v, col=col: col < v,
-            "minimum": lambda v, col=col: col >= v,
-            "exclusiveMinimum": lambda v, col=col: col > v,
-            "multipleOf": lambda v, col=col: (col == 0) | ((col % v) == 0),
-            "const": lambda v, col=col: col == v,
-            "pattern": lambda v, col=col: col.str.contains(v),
-            "minLength": lambda v, col=col: col.str.len_chars() >= v,
-            "maxLength": lambda v, col=col: col.str.len_chars() <= v,
-        }
-        if "anyOf" in column_properties:
-            checks = [
-                check(x[key])
-                for key, check in filters.items()
-                for x in column_properties["anyOf"]
-                if key in x
-            ]
-        else:
-            checks = []
-        checks += [
-            check(column_properties[key])
-            for key, check in filters.items()
-            if key in column_properties
-        ]
-        if checks:
-            n_invalid_rows = 0
-            for check in checks:
-                lazy_df = dataframe_tmp.lazy()
-                lazy_df = lazy_df.filter(
-                    ~check
-                )  # get failing rows (nulls will evaluate to null on boolean check, we only want failures (false)))
-                invalid_rows = lazy_df.collect()
-                n_invalid_rows += invalid_rows.height
-            if n_invalid_rows > 0:
-                errors.append(
-                    ErrorWrapper(
-                        RowValueError(
-                            f"{n_invalid_rows} row{'' if n_invalid_rows == 1 else 's'} "
-                            "with out of bound values."
-                        ),
-                        loc=column_name,
-                    )
-                )
+        if lf is None or column_name in invalid_dtype_columns:
+            continue
 
+        # Bound checks (Phase 2)
+        checks = _build_bound_checks(column_name, column_properties)
+        if checks:
+            bound_aliases = [_add_scalar((~check).sum()) for check in checks]
+
+            def _decode_bounds(
+                results: Sequence[pl.DataFrame],
+                aliases: tuple[str, ...] = tuple(bound_aliases),
+                err_loc: str = loc,
+            ) -> list[ErrorWrapper]:
+                n_invalid_rows = sum(
+                    int(_scalar_value(results, alias) or 0) for alias in aliases
+                )
+                if n_invalid_rows > 0:
+                    return [
+                        ErrorWrapper(
+                            RowValueError(
+                                f"{n_invalid_rows} row{'' if n_invalid_rows == 1 else 's'} "
+                                "with out of bound values."
+                            ),
+                            loc=err_loc,
+                        )
+                    ]
+                return []
+
+            entries.append(_decode_bounds)
+
+        # Custom Field(constraints=...) subplan (Phase 2)
         if column_info.constraints is not None:
             custom_constraints = column_info.constraints
             if isinstance(custom_constraints, pl.Expr):
@@ -396,68 +574,119 @@ def _find_errors(  # noqa: C901
             constraints = pl.any_horizontal(
                 [constraint.not_() for constraint in custom_constraints]
             )
-            if "_" in constraints.meta.root_names():
-                # An underscore is an alias for the current field
-                illegal_rows = dataframe_tmp.with_columns(
-                    pl.col(column_name).alias("_")
-                ).filter(constraints)
-            else:
-                illegal_rows = dataframe_tmp.filter(constraints)
-            if illegal_rows.height > 0:
-                errors.append(
-                    ErrorWrapper(
-                        RowValueError(
-                            f"{illegal_rows.height} "
-                            f"row{'' if illegal_rows.height == 1 else 's'} "
-                            "does not match custom constraints."
-                        ),
-                        loc=column_name,
-                    )
+            root_names = constraints.meta.root_names()
+            can_evaluate = True
+            for root_name in root_names:
+                actual_name = column_name if root_name == "_" else root_name
+                if (
+                    actual_name not in frame_name_set
+                    or actual_name in invalid_dtype_columns
+                ):
+                    can_evaluate = False
+                    break
+            if can_evaluate:
+                constraint_lf = (
+                    lf.with_columns(pl.col(column_name).alias("_"))
+                    if "_" in root_names
+                    else lf
+                )
+                constraint_plan_idx = len(plans)
+                plans.append(
+                    constraint_lf.filter(constraints).select(pl.len().alias("n"))
                 )
 
+                def _decode_constraint(
+                    results: Sequence[pl.DataFrame],
+                    plan_idx: int = constraint_plan_idx,
+                    err_loc: str = loc,
+                ) -> list[ErrorWrapper]:
+                    n_illegal = int(results[plan_idx].item())
+                    if n_illegal > 0:
+                        return [
+                            ErrorWrapper(
+                                RowValueError(
+                                    f"{n_illegal} row{'' if n_illegal == 1 else 's'} "
+                                    "does not match custom constraints."
+                                ),
+                                loc=err_loc,
+                            )
+                        ]
+                    return []
+
+                entries.append(_decode_constraint)
+
+    if lf is not None and scalar_exprs:
+        scalar_plan_idx = len(plans)
+        plans.append(lf.select(scalar_exprs))
+
+    return entries
+
+
+def _find_errors(
+    dataframe: pl.DataFrame | pl.LazyFrame,
+    schema: type[Model],
+    columns: Sequence[str] | None = None,
+    allow_missing_columns: bool = False,
+    allow_superfluous_columns: bool = False,
+    mode: Literal["full", "schema_only"] = "full",
+    engine: EngineType = "auto",
+) -> list[ErrorWrapper]:
+    """Validate the given dataframe or lazyframe.
+
+    Args:
+        dataframe: Polars DataFrame or LazyFrame to be validated.
+        schema: Patito model which specifies how the dataframe should be structured.
+        columns: If specified, only validate the given columns. Missing columns will
+            check if any specified columns are missing from the inputted dataframe,
+            and superfluous columns will check if any columns not specified in the
+            schema are present in the columns list.
+        allow_missing_columns: If True, missing columns will not be considered an error.
+        allow_superfluous_columns: If True, additional columns will not be considered an error.
+        mode: Validation mode, either ``"full"`` or ``"schema_only"``.
+        engine: Execution engine forwarded to ``polars.collect_all``.
+
+    Returns:
+        A list of patito.exception.ErrorWrapper instances. The specific validation
+        error can be retrieved from the "exc" attribute on each error wrapper instance.
+
+    """
+    is_lazy = isinstance(dataframe, pl.LazyFrame)
+    frame_schema = dataframe.collect_schema() if is_lazy else dataframe.schema
+    lf: pl.LazyFrame | None = None
+    if mode == "full":
+        lf = dataframe if is_lazy else dataframe.lazy()
+
+    plans: list[pl.LazyFrame] = []
+    entries = _build_validation_entries(
+        frame_schema=frame_schema,
+        schema=schema,
+        lf=lf,
+        plans=plans,
+        columns=columns,
+        allow_missing_columns=allow_missing_columns,
+        allow_superfluous_columns=allow_superfluous_columns,
+    )
+    results = pl.collect_all(plans, engine=engine) if plans else []
+    errors: list[ErrorWrapper] = []
+    for entry in entries:
+        errors.extend(entry(results))
     return errors
 
 
-def _find_enum_errors(
-    df: pl.DataFrame, column_name: str, props: dict[str, Any], schema: type[Model]
-) -> ErrorWrapper | None:
-    if "enum" not in props:
-        if "items" in props and "enum" in props["items"]:
-            return _find_enum_errors(df, column_name, props["items"], schema)
-        for item in props.get("anyOf", []):
-            if "enum" in item:
-                return _find_enum_errors(df, column_name, item, schema)
-            if (
-                "$ref" in item
-            ):  # If the item is a reference to another definition pass it as the properties
-                return _find_enum_errors(
-                    df,
-                    column_name,
-                    schema.model_json_schema()["$defs"][item["$ref"]],
-                    schema,
-                )
-        return None
-    permissible_values = set(props["enum"])
-    if column_name in schema.nullable_columns:
-        permissible_values.add(None)
-    if isinstance(df[column_name].dtype, pl.List):
-        col_series = df[column_name]
-        actual_values = set(
-            col_series.filter(col_series.is_null() | (col_series.list.len() > 0))
-            .explode(**_SERIES_EXPLODE_KWARGS)
-            .unique()
-        )
-    else:
-        actual_values = set(df[column_name].unique())
-    impermissible_values = actual_values - permissible_values
-    if impermissible_values:
-        return ErrorWrapper(
-            RowValueError(f"Rows with invalid values: {impermissible_values}."),
-            loc=column_name,
-        )
-    return None
+@overload
+def validate(
+    dataframe: pl.LazyFrame,
+    schema: type[Model],
+    columns: Sequence[str] | None = None,
+    allow_missing_columns: bool = False,
+    allow_superfluous_columns: bool = False,
+    drop_superfluous_columns: bool = False,
+    mode: ValidationMode = "full",
+    engine: EngineType = "auto",
+) -> pl.LazyFrame: ...
 
 
+@overload
 def validate(
     dataframe: pd.DataFrame | pl.DataFrame,
     schema: type[Model],
@@ -465,19 +694,45 @@ def validate(
     allow_missing_columns: bool = False,
     allow_superfluous_columns: bool = False,
     drop_superfluous_columns: bool = False,
-) -> pl.DataFrame:
-    """Validate the given dataframe.
+    mode: Literal["full", "schema_only"] = "full",
+    engine: EngineType = "auto",
+) -> pl.DataFrame: ...
+
+
+def validate(
+    dataframe: pd.DataFrame | pl.DataFrame | pl.LazyFrame,
+    schema: type[Model],
+    columns: Sequence[str] | None = None,
+    allow_missing_columns: bool = False,
+    allow_superfluous_columns: bool = False,
+    drop_superfluous_columns: bool = False,
+    mode: ValidationMode = "full",
+    engine: EngineType = "auto",
+) -> pl.DataFrame | pl.LazyFrame:
+    """Validate the given dataframe or lazyframe.
 
     Args:
-        dataframe: Polars DataFrame to be validated.
+        dataframe: Polars DataFrame, Polars LazyFrame, or pandas DataFrame to be
+            validated.
         schema: Patito model which specifies how the dataframe should be structured.
         columns: Optional list of columns to validate. If not provided, all columns
             of the dataframe will be validated.
         allow_missing_columns: If True, missing columns will not be considered an error.
         allow_superfluous_columns: If True, additional columns will not be considered an error.
         drop_superfluous_columns: If True, drop any columns not specified in the schema before validation.
+        mode: Validation mode. ``"full"`` (default) executes schema checks and a batched
+            single-pass lazy aggregation over data checks without materializing the full
+            frame. ``"schema_only"`` validates column names and dtypes without scanning
+            rows. ``"deferred"`` (LazyFrame only) validates schema immediately and
+            attaches data validation to execute during ``.collect()`` or ``.sink_*()``.
+        engine: Execution engine forwarded to ``polars.collect_all`` (e.g. ``"auto"``,
+            ``"in-memory"``, or ``"streaming"``).
+
+    Returns:
+        The validated Polars DataFrame or LazyFrame (preserving the input frame type).
 
     Raises:
+        ValueError: If incompatible options or an invalid validation mode are passed.
         DataFrameValidationError: If the given dataframe does not match the given schema.
 
     """
@@ -485,27 +740,85 @@ def validate(
         raise ValueError(
             "Cannot specify both 'columns' and 'drop_superfluous_columns'."
         )
+    if mode not in ("full", "schema_only", "deferred"):
+        raise ValueError(
+            f"Invalid validation mode: {mode!r}. "
+            "Expected 'full', 'schema_only', or 'deferred'."
+        )
 
-    if _PANDAS_AVAILABLE and isinstance(dataframe, pd.DataFrame):
-        polars_dataframe = pl.from_pandas(dataframe)
+    is_lazy = isinstance(dataframe, pl.LazyFrame)
+    if mode == "deferred" and not is_lazy:
+        raise ValueError("mode='deferred' is only supported for LazyFrame inputs.")
+
+    polars_frame: pl.DataFrame | pl.LazyFrame
+    if is_lazy:
+        polars_frame = _transform_df(dataframe.clone(), schema)
+    elif _PANDAS_AVAILABLE and isinstance(dataframe, pd.DataFrame):
+        polars_frame = _transform_df(pl.from_pandas(dataframe), schema)
     else:
-        polars_dataframe = cast(pl.DataFrame, dataframe).clone()
-
-    polars_dataframe = _transform_df(polars_dataframe, schema)
+        polars_frame = _transform_df(cast(pl.DataFrame, dataframe).clone(), schema)
 
     if drop_superfluous_columns:
         # NOTE: dropping rather than selecting to get the correct error messages
-        to_drop = set(dataframe.columns) - set(schema.columns)
-        polars_dataframe = polars_dataframe.drop(to_drop)
+        current_cols = (
+            polars_frame.collect_schema().names()
+            if is_lazy
+            else list(polars_frame.columns)
+        )
+        schema_cols = set(schema.columns)
+        to_drop = [col for col in current_cols if col not in schema_cols]
+        if to_drop:
+            polars_frame = polars_frame.drop(to_drop)
+
+    if mode == "deferred":
+        assert isinstance(polars_frame, pl.LazyFrame)
+        schema_errors = _find_errors(
+            dataframe=polars_frame,
+            schema=schema,
+            columns=columns,
+            allow_missing_columns=allow_missing_columns,
+            allow_superfluous_columns=allow_superfluous_columns,
+            mode="schema_only",
+            engine=engine,
+        )
+        if schema_errors:
+            raise DataFrameValidationError(errors=schema_errors, model=schema)
+
+        validated_schema = polars_frame.collect_schema()
+
+        def _validate_batch(df: pl.DataFrame) -> pl.DataFrame:
+            batch_errors = _find_errors(
+                dataframe=df,
+                schema=schema,
+                columns=columns,
+                allow_missing_columns=allow_missing_columns,
+                allow_superfluous_columns=allow_superfluous_columns,
+                mode="full",
+                engine=engine,
+            )
+            if batch_errors:
+                raise DataFrameValidationError(errors=batch_errors, model=schema)
+            return df
+
+        return polars_frame.map_batches(
+            _validate_batch,
+            schema=validated_schema,
+            predicate_pushdown=False,
+            projection_pushdown=False,
+            slice_pushdown=False,
+            streamable=False,
+        )
 
     errors = _find_errors(
-        dataframe=polars_dataframe,
+        dataframe=polars_frame,
         schema=schema,
         columns=columns,
         allow_missing_columns=allow_missing_columns,
         allow_superfluous_columns=allow_superfluous_columns,
+        mode=mode,
+        engine=engine,
     )
     if errors:
         raise DataFrameValidationError(errors=errors, model=schema)
 
-    return polars_dataframe
+    return polars_frame

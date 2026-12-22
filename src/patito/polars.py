@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -11,10 +18,12 @@ from typing import (
     Literal,
     TypeVar,
     cast,
+    overload,
 )
 
 import polars as pl
 from polars._typing import IntoExpr
+from polars.lazyframe.in_process import InProcessQuery
 from pydantic import AliasChoices, AliasGenerator, AliasPath, create_model
 
 from patito._pydantic.column_info import ColumnInfo
@@ -72,6 +81,105 @@ def _cast_struct_expr(
     return expr.cast(target, strict=True)
 
 
+def _prepare_csv_args(
+    model: type[Model],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    is_scan: bool,
+) -> tuple[tuple[Any, ...], dict[str, Any], bool, bool, Callable[[str], str] | None]:
+    """Prepare CSV arguments for model-aware ``read_csv`` and ``scan_csv``."""
+    kwargs.setdefault("schema_overrides", model.dtypes)
+    has_header = bool(kwargs.get("has_header", True))
+    rename_headerless = (
+        not has_header and "columns" not in kwargs and "new_columns" not in kwargs
+    )
+    if rename_headerless and isinstance(kwargs["schema_overrides"], Mapping):
+        col_start = 0 if _POLARS_MAJOR_VERSION >= 2 else 1
+        col_positions = {
+            name: f"column_{i + col_start}" for i, name in enumerate(model.columns)
+        }
+        kwargs["schema_overrides"] = {
+            col_positions.get(col, col): dtype
+            for col, dtype in kwargs["schema_overrides"].items()
+        }
+
+    alias_gen = model.model_config.get("alias_generator")
+    alias_func: Callable[[str], str] | None = None
+    if alias_gen is not None:
+        if isinstance(alias_gen, AliasGenerator):
+            alias_func = alias_gen.validation_alias or alias_gen.alias
+        else:
+            alias_func = alias_gen
+
+    if (
+        has_header
+        and alias_func is not None
+        and isinstance(kwargs["schema_overrides"], Mapping)
+    ):
+        source = args[0] if args else kwargs.get("source")
+        header_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k
+            not in {
+                "source",
+                "schema_overrides",
+                "schema",
+                "dtypes",
+                "n_rows",
+                "columns",
+                "new_columns",
+            }
+        }
+
+        def _peek_columns(src: Any) -> list[str]:
+            if is_scan:
+                return pl.scan_csv(src, **header_kwargs).collect_schema().names()
+            return pl.read_csv(src, n_rows=0, **header_kwargs).columns
+
+        if hasattr(source, "read"):
+            if callable(getattr(source, "seekable", None)) and source.seekable():
+                pos = source.tell()
+                raw_cols = _peek_columns(source)
+                source.seek(pos)
+            else:
+                data = source.read()
+                buf: io.BytesIO | io.StringIO = (
+                    io.BytesIO(data)
+                    if isinstance(data, (bytes, bytearray))
+                    else io.StringIO(data)
+                )
+                raw_cols = _peek_columns(buf)
+                buf.seek(0)
+                if args:
+                    args = (buf, *args[1:])
+                else:
+                    kwargs["source"] = buf
+        else:
+            raw_cols = _peek_columns(source)
+
+        overrides = kwargs["schema_overrides"]
+        mapped_overrides = {}
+        for raw_col in raw_cols:
+            if raw_col in overrides:
+                mapped_overrides[raw_col] = overrides[raw_col]
+            elif (aliased := alias_func(raw_col)) in overrides:
+                mapped_overrides[raw_col] = overrides[aliased]
+        kwargs["schema_overrides"] = mapped_overrides
+
+    return args, kwargs, has_header, rename_headerless, alias_func
+
+
+def _require_model(frame: DataFrame[Any] | LazyFrame[Any], method_name: str) -> None:
+    """Raise TypeError when a model-dependent method is invoked without a model."""
+    if not hasattr(frame, "model"):
+        raise TypeError(
+            f"You must invoke {frame.__class__.__name__}.set_model() "
+            f"before invoking {frame.__class__.__name__}.{method_name}()."
+        )
+
+
 DF = TypeVar("DF", bound="DataFrame")
 LDF = TypeVar("LDF", bound="LazyFrame")
 ModelType = TypeVar("ModelType", bound="Model")
@@ -97,27 +205,96 @@ class ModelGenerator(Iterator[ModelType], Generic[ModelType]):
         return self
 
 
+class _PatitoInProcessQuery(InProcessQuery, Generic[ModelType]):
+    """InProcessQuery wrapper preserving Patito DataFrame subclass on fetch."""
+
+    def __init__(
+        self,
+        ipq: Any,
+        wrap: Callable[[pl.DataFrame], DataFrame[ModelType]],
+    ) -> None:
+        super().__init__(ipq)
+        self._wrap = wrap
+
+    def fetch(self) -> DataFrame[ModelType] | None:
+        if (out := self._inner.fetch()) is not None:
+            return self._wrap(pl.DataFrame._from_pydf(out))
+        return None
+
+    def fetch_blocking(self) -> DataFrame[ModelType]:
+        return self._wrap(pl.DataFrame._from_pydf(self._inner.fetch_blocking()))
+
+
+class _GeventDataFrameResultWrapper(Generic[ModelType]):
+    """Wrapper around Polars gevent async result returning a Patito DataFrame."""
+
+    def __init__(
+        self,
+        inner: Any,
+        wrap: Callable[[pl.DataFrame], DataFrame[ModelType]],
+    ) -> None:
+        self._inner = inner
+        self._wrap = wrap
+
+    def get(
+        self,
+        block: bool = True,
+        timeout: float | int | None = None,
+    ) -> DataFrame[ModelType]:
+        return self._wrap(self._inner.get(block=block, timeout=timeout))
+
+
 class LazyFrame(pl.LazyFrame, Generic[ModelType]):
-    """LazyFrame class associated to DataFrame."""
+    """A sub-class of ``polars.LazyFrame`` with additional ``Model`` functionality."""
 
     model: type[ModelType]
 
+    def __init__(
+        self,
+        data: Any = None,
+        schema: Any = None,
+        *,
+        schema_overrides: Any = None,
+        strict: bool = True,
+        orient: Any = None,
+        infer_schema_length: int | None = 100,
+        nan_to_null: bool = False,
+    ) -> None:
+        """Construct a Patito LazyFrame from data or an existing polars LazyFrame."""
+        if isinstance(data, pl.LazyFrame):
+            if schema is not None or schema_overrides is not None or orient is not None:
+                raise ValueError(
+                    "Cannot specify 'schema', 'schema_overrides', or 'orient' "
+                    "when constructing LazyFrame from an existing polars.LazyFrame."
+                )
+            self._ldf = data._ldf
+            return
+        super().__init__(
+            data=data,
+            schema=schema,
+            schema_overrides=schema_overrides,
+            strict=strict,
+            orient=orient,
+            infer_schema_length=infer_schema_length,
+            nan_to_null=nan_to_null,
+        )
+
     def set_model(self, model: type[OtherModelType]) -> LazyFrame[OtherModelType]:
-        """Associate a given patito ``Model`` with the dataframe.
+        """Associate a given patito ``Model`` with the lazyframe.
 
         The model schema is used by methods that depend on a model being associated with
-        the given dataframe such as :ref:`DataFrame.validate() <DataFrame.validate>`
-        and :ref:`DataFrame.get() <DataFrame.get>`.
+        the given lazyframe such as :ref:`LazyFrame.validate() <LazyFrame.validate>`
+        and :ref:`LazyFrame.get() <LazyFrame.get>`.
 
-        ``DataFrame(...).set_model(Model)`` is equivalent with ``Model.DataFrame(...)``.
+        ``LazyFrame(...).set_model(Model)`` is equivalent to ``Model.LazyFrame(...)``.
 
         Args:
             model (Model): Sub-class of ``patito.Model`` declaring the schema of the
-                dataframe.
+                lazyframe.
 
         Returns:
-            DataFrame[Model]: Returns the same dataframe, but with an attached model
-            that is required for certain model-specific dataframe methods to work.
+            LazyFrame[Model]: Returns the same lazyframe, but with an attached model
+            that is required for certain model-specific lazyframe methods to work.
 
         Examples:
             >>> from typing_extensions import Literal
@@ -127,23 +304,11 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             ...     year: int = pt.Field(dtype=pl.UInt16)
             ...     letter: Literal["A", "B"] = pt.Field(dtype=pl.Categorical)
             ...
-            >>> classes = pt.DataFrame(
+            >>> classes = pt.LazyFrame(
             ...     {"year": [1, 1, 2, 2], "letter": list("ABAB")}
             ... ).set_model(SchoolClass)
-            >>> classes
-            shape: (4, 2)
-            ┌──────┬────────┐
-            │ year ┆ letter │
-            │ ---  ┆ ---    │
-            │ i64  ┆ str    │
-            ╞══════╪════════╡
-            │ 1    ┆ A      │
-            │ 1    ┆ B      │
-            │ 2    ┆ A      │
-            │ 2    ┆ B      │
-            └──────┴────────┘
-            >>> casted_classes = classes.cast()
-            >>> casted_classes
+            >>> casted_classes = classes.cast().validate()
+            >>> casted_classes.collect()
             shape: (4, 2)
             ┌──────┬────────┐
             │ year ┆ letter │
@@ -155,7 +320,6 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             │ 2    ┆ A      │
             │ 2    ┆ B      │
             └──────┴────────┘
-            >>> casted_classes.validate()
 
         """
         return model.LazyFrame._from_pyldf(self._ldf)  # type: ignore
@@ -163,22 +327,64 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
     def _wrap_collected(self, df: pl.DataFrame) -> DataFrame[ModelType]:
         """Wrap a collected Polars DataFrame in the associated DataFrame subclass."""
         if getattr(self, "model", False):
-            return self.model.DataFrame._from_pydf(df._df)
+            return cast(DataFrame[ModelType], self.model.DataFrame._from_pydf(df._df))
         return cast(DataFrame[ModelType], DataFrame._from_pydf(df._df))
 
     def collect(
         self,
-        *args,
-        **kwargs,
-    ) -> DataFrame[ModelType]:  # noqa: DAR101, DAR201
-        """Collect into a DataFrame.
+        *args: Any,
+        **kwargs: Any,
+    ) -> DataFrame[ModelType]:
+        """Collect into a Patito DataFrame.
 
-        See documentation of polars.DataFrame.collect for full description of
+        See documentation of ``polars.LazyFrame.collect`` for full description of
+        parameters. When ``background=True``, returns an ``InProcessQuery`` whose
+        ``fetch()`` and ``fetch_blocking()`` return a Patito DataFrame.
+        """
+        result: Any = super().collect(*args, **kwargs)
+        if isinstance(result, pl.DataFrame):
+            return self._wrap_collected(result)
+        return cast(
+            DataFrame[ModelType],
+            _PatitoInProcessQuery(result._inner, self._wrap_collected),
+        )
+
+    @overload
+    def collect_async(
+        self,
+        *,
+        gevent: Literal[False] = False,
+        **kwargs: Any,
+    ) -> Awaitable[DataFrame[ModelType]]: ...
+
+    @overload
+    def collect_async(
+        self,
+        *,
+        gevent: Literal[True],
+        **kwargs: Any,
+    ) -> _GeventDataFrameResultWrapper[ModelType]: ...
+
+    def collect_async(
+        self,
+        *,
+        gevent: bool = False,
+        **kwargs: Any,
+    ) -> Awaitable[DataFrame[ModelType]] | _GeventDataFrameResultWrapper[ModelType]:
+        """Asynchronously collect into a Patito DataFrame.
+
+        See documentation of ``polars.LazyFrame.collect_async`` for full description of
         parameters.
         """
-        background = kwargs.pop("background", False)
-        df: pl.DataFrame = super().collect(*args, background=background, **kwargs)
-        return self._wrap_collected(df)
+        if gevent:
+            inner = super().collect_async(gevent=True, **kwargs)
+            return _GeventDataFrameResultWrapper(inner, self._wrap_collected)
+
+        async def _collect() -> DataFrame[ModelType]:
+            df = await super(LazyFrame, self).collect_async(gevent=False, **kwargs)
+            return self._wrap_collected(df)
+
+        return _collect()
 
     def _collect_eager(
         self,
@@ -188,6 +394,185 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
         """Collect an internal eager operation while preserving the DataFrame subclass."""
         df: pl.DataFrame = super()._collect_eager(*args, **kwargs)  # type: ignore[misc]
         return self._wrap_collected(df)
+
+    def as_polars(self) -> pl.LazyFrame:
+        """Convert patito lazyframe to a plain polars lazyframe."""
+        return pl.LazyFrame._from_pyldf(self._ldf)
+
+    def validate(
+        self: LDF,
+        columns: Sequence[str] | None = None,
+        **kwargs: Any,
+    ) -> LDF:
+        """Validate the schema and content of the lazyframe.
+
+        You must invoke ``.set_model()`` before invoking ``.validate()`` in order
+        to specify how the lazyframe should be validated.
+
+        Args:
+            columns: Optional list of columns to validate.
+            **kwargs: Additional keyword arguments forwarded to ``Model.validate``
+                (such as ``allow_missing_columns``, ``allow_superfluous_columns``,
+                ``drop_superfluous_columns``, ``mode``, and ``engine``).
+
+        Returns:
+            LazyFrame[Model]: The validated (and possibly transformed) patito lazyframe.
+
+        Raises:
+            patito.exceptions.DataFrameValidationError: If the lazyframe does not match
+                the specified schema.
+            TypeError: If ``LazyFrame.set_model()`` has not been invoked prior to
+                validation.
+
+        """
+        _require_model(self, "validate")
+        return cast(LDF, self.model.validate(dataframe=self, columns=columns, **kwargs))
+
+    def drop(
+        self: LDF,
+        columns: Any = None,
+        *more_columns: Any,
+        strict: bool = True,
+    ) -> LDF:
+        """Drop one or more columns from the lazyframe.
+
+        If no columns are provided then all columns `not` specified by the associated
+        patito model, for instance set with
+        :ref:`LazyFrame.set_model <LazyFrame.set_model>`, are dropped.
+
+        Args:
+            columns: A single column name, selector, or iterable of column names to
+                drop. If not specified (and no extra positional arguments are passed),
+                all columns *not* specified by the associated model will be dropped.
+            *more_columns: Additional column names, selectors, or iterables to drop.
+            strict: Validate that all column names exist in the current schema.
+
+        Returns:
+            LazyFrame[Model]: New lazyframe without the specified columns.
+
+        """
+        if columns is None and not more_columns:
+            _require_model(self, "drop")
+            model_columns = set(self.model.columns)
+            extra = [
+                col for col in self.collect_schema().names() if col not in model_columns
+            ]
+            if not extra:
+                return self
+            return cast(LDF, super().drop(extra, strict=strict))
+        drop_args = (columns, *more_columns) if columns is not None else more_columns
+        return cast(LDF, super().drop(*drop_args, strict=strict))
+
+    def fill_null(
+        self: LDF,
+        value: Any | None = None,
+        strategy: Literal[
+            "forward", "backward", "min", "max", "mean", "zero", "one", "defaults"
+        ]
+        | None = None,
+        limit: int | None = None,
+        *,
+        matches_supertype: bool = True,
+    ) -> LDF:
+        """Fill null values using a filling strategy, literal, or ``Expr``.
+
+        If ``"defaults"`` is provided as the strategy, the model fields with default
+        values are used to fill missing values lazily.
+
+        Args:
+            value: Value used to fill null values.
+            strategy: Accepts the same arguments as ``polars.LazyFrame.fill_null`` in
+                addition to ``"defaults"`` which will use the field's default value if
+                provided.
+            limit: The number of consecutive null values to forward/backward fill.
+                Only valid if ``strategy`` is ``"forward"`` or ``"backward"``.
+            matches_supertype: Fill all matching supertype of the fill ``value``.
+
+        Returns:
+            LazyFrame[Model]: A new lazyframe with nulls filled according to ``strategy``.
+
+        """
+        if strategy != "defaults":
+            return cast(
+                LDF,
+                super().fill_null(
+                    value=value,
+                    strategy=strategy,
+                    limit=limit,
+                    matches_supertype=matches_supertype,
+                ),
+            )
+        _require_model(self, "fill_null")
+        defaults = self.model.defaults
+        if not defaults:
+            return self
+        schema_names = set(self.collect_schema().names())
+        dtypes = self.model.dtypes
+        return self.with_columns(
+            [
+                (
+                    pl.col(column).fill_null(pl.lit(default_value, dtypes[column]))
+                    if column in schema_names
+                    else pl.lit(default_value, dtypes[column]).alias(column)
+                )
+                for column, default_value in defaults.items()
+            ]
+        )
+
+    def get(self, predicate: pl.Expr | None = None) -> ModelType:
+        """Fetch the single row that matches the given polars predicate.
+
+        Executes ``.head(2).collect()`` so unselective predicates never materialize
+        an entire large scan into memory.
+
+        Args:
+            predicate: A polars expression defining the criteria of the filter.
+
+        Returns:
+            Model: A pydantic-derived base model representing the given row.
+
+        Raises:
+            RowDoesNotExist: If zero rows evaluate to true for the given predicate.
+            MultipleRowsReturned: If more than one row evaluates to true for the given
+                predicate.
+
+        """
+        lf = self if predicate is None else self.filter(predicate)
+        rows = lf.head(2).collect()
+        if rows.height == 0:
+            raise RowDoesNotExist(f"{self.__class__.__name__}.get() yielded 0 rows.")
+        if rows.height > 1:
+            raise MultipleRowsReturned(
+                f"{self.__class__.__name__}.get() yielded more than 1 row."
+            )
+        if hasattr(self, "model"):
+            return self.model.from_row(rows)
+        return rows._pydantic_model().from_row(rows)  # type: ignore[return-value]
+
+    def iter_models(
+        self, validate_df: bool = True, validate_model: bool = False
+    ) -> ModelGenerator[ModelType]:
+        """Validate, collect, and iterate over rows in the lazyframe as pydantic models.
+
+        Args:
+            validate_df: If set to ``True``, the lazyframe will be validated before
+                collecting and making models out of each row.
+            validate_model: If set to ``True``, each model will be validated when
+                constructing.
+
+        Yields:
+            Model: A pydantic-derived model representing the given row.
+
+        Raises:
+            TypeError: If ``LazyFrame.set_model()`` has not been invoked prior to
+                iteration.
+
+        """
+        _require_model(self, "iter_models")
+        lf = self.validate(drop_superfluous_columns=True) if validate_df else self
+        return lf.collect().iter_models(
+            validate_df=False, validate_model=validate_model
+        )
 
     def derive(self: LDF, columns: list[str] | None = None) -> LDF:
         """Populate columns which have ``pt.Field(derived_from=...)`` definitions.
@@ -203,11 +588,12 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                 columns are used.
 
         Returns:
-            DataFrame[Model]: A new dataframe where all derivable columns are provided.
+            LazyFrame[Model]: A new lazyframe where all derivable columns are provided.
 
         Raises:
-            TypeError: If the ``derived_from`` parameter of ``patito.Field`` is given
-                as something else than a string or polars expression.
+            TypeError: If ``LazyFrame.set_model()`` has not been invoked, or if the
+                ``derived_from`` parameter of ``patito.Field`` is given as something
+                other than a string or polars expression.
 
         Examples:
             >>> import patito as pt
@@ -216,7 +602,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             ...     bar: int = pt.Field(derived_from="foo")
             ...     double_bar: int = pt.Field(derived_from=2 * pl.col("bar"))
             ...
-            >>> Foo.DataFrame({"foo": [1, 2]}).derive()
+            >>> Foo.LazyFrame({"foo": [1, 2]}).derive().collect()
             shape: (2, 3)
             ┌─────┬────────────┬─────┐
             │ bar ┆ double_bar ┆ foo │
@@ -228,7 +614,8 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             └─────┴────────────┴─────┘
 
         """
-        derived_columns = []
+        _require_model(self, "derive")
+        derived_columns: list[str] = []
         props = self.model._schema_properties()
         original_columns = self.collect_schema().names()
         to_derive = self.model.derived_columns if columns is None else columns
@@ -253,7 +640,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
         self,
         lf: LDF,
         column_name: str,
-        column_infos: dict[str, ColumnInfo],
+        column_infos: Mapping[str, ColumnInfo],
     ) -> tuple[LDF, Sequence[str]]:
         if (
             column_infos.get(column_name, None) is None
@@ -263,7 +650,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
 
         derived_from = column_infos[column_name].derived_from
         dtype = self.model.dtypes[column_name]
-        derived_columns = []
+        derived_columns: list[str] = []
 
         if isinstance(derived_from, str):
             lf = lf.with_columns(pl.col(derived_from).cast(dtype).alias(column_name))
@@ -284,21 +671,26 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
     def unalias(self: LDF) -> LDF:
         """Un-aliases column names using information from pydantic validation_alias.
 
-        In order of preference - model field name then validation_aliases in order of occurrence
+        In order of preference - model field name then validation_aliases in order of occurrence.
 
-        limitation - AliasChoice validation type only supports selecting a single element of an array
+        limitation - AliasChoice validation type only supports selecting a single element of an array.
 
         Returns:
-            DataFrame[Model]: A dataframe with columns normalized to model names.
+            LazyFrame[Model]: A lazyframe with columns normalized to model names.
+
+        Raises:
+            TypeError: If ``LazyFrame.set_model()`` has not been invoked.
 
         """
+        _require_model(self, "unalias")
         if not any(fi.validation_alias for fi in self.model.model_fields.values()):
             return self
+        schema_names = set(self.collect_schema().names())
         exprs = []
 
         def to_expr(va: str | AliasPath | AliasChoices) -> pl.Expr | None:
             if isinstance(va, str):
-                return pl.col(va) if va in self.collect_schema() else None
+                return pl.col(va) if va in schema_names else None
             elif isinstance(va, AliasPath):
                 if len(va.path) != 2 or not isinstance(va.path[1], int):
                     raise NotImplementedError(
@@ -306,7 +698,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                     )
                 return (
                     pl.col(str(va.path[0])).list.get(va.path[1], null_on_oob=True)
-                    if va.path[0] in self.collect_schema()
+                    if va.path[0] in schema_names
                     else None
                 )
             elif isinstance(va, AliasChoices):
@@ -329,7 +721,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                 exprs.append(pl.col(name))
             else:
                 expr = to_expr(field_info.validation_alias)
-                if name in self.collect_schema().names():
+                if name in schema_names:
                     if expr is None:
                         exprs.append(pl.col(name))
                     else:
@@ -355,7 +747,10 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                 columns are casted.
 
         Returns:
-            LazyFrame[Model]: A dataframe with columns casted to the correct dtypes.
+            LazyFrame[Model]: A lazyframe with columns casted to the correct dtypes.
+
+        Raises:
+            TypeError: If ``LazyFrame.set_model()`` has not been invoked.
 
         Examples:
             Create a simple model:
@@ -380,16 +775,26 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             └───────┴────────────┘
 
         """
-        properties = self.model._schema_properties()
+        _require_model(self, "cast")
+        column_infos = self.model.column_infos
         valid_dtypes = self.model.valid_dtypes
         default_dtypes = self.model.dtypes
-        columns = columns or self.collect_schema().names()
+        schema = self.collect_schema()
+        target_columns = set(columns) if columns is not None else set(schema.names())
         exprs = []
-        for column, current_dtype in self.collect_schema().items():
-            if (column not in columns) or (column not in properties):
+        for column, current_dtype in schema.items():
+            if (column not in target_columns) or (column not in column_infos):
                 exprs.append(pl.col(column))
-            elif "dtype" in properties[column]:
-                exprs.append(pl.col(column).cast(properties[column]["dtype"]))
+            elif column_infos[column].dtype is not None:
+                target_dtype = default_dtypes[column]
+                if not strict and _contains_struct(target_dtype):
+                    exprs.append(
+                        _cast_struct_expr(
+                            pl.col(column), current_dtype, target_dtype
+                        ).alias(column)
+                    )
+                else:
+                    exprs.append(pl.col(column).cast(target_dtype, strict=True))
             elif not strict and current_dtype in valid_dtypes[column]:
                 exprs.append(pl.col(column))
             else:
@@ -402,15 +807,175 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                     )
                 else:
                     exprs.append(pl.col(column).cast(target_dtype, strict=True))
+        if not exprs:
+            return self
         return self.with_columns(exprs)
 
     @classmethod
     def from_existing(cls: type[LDF], lf: pl.LazyFrame) -> LDF:
-        """Construct a patito.DataFrame object from an existing polars.DataFrame object."""
-        if getattr(cls, "model", False):
-            return cls.model.LazyFrame._from_pyldf(super().lazy(lf)._ldf)  # type: ignore
+        """Construct a patito.LazyFrame object from an existing polars.LazyFrame object.
 
-        return LazyFrame._from_pyldf(lf._ldf)  # type: ignore
+        Args:
+            lf: Existing ``polars.LazyFrame`` to wrap.
+
+        Returns:
+            LazyFrame[Model]: A Patito lazyframe sharing the underlying logical plan.
+
+        Raises:
+            TypeError: If ``lf`` is not a ``polars.LazyFrame``.
+
+        """
+        if not isinstance(lf, pl.LazyFrame):
+            raise TypeError(
+                f"{cls.__name__}.from_existing() expects a polars.LazyFrame, "
+                f"got {type(lf)}."
+            )
+        if getattr(cls, "model", False):
+            return cls.model.LazyFrame._from_pyldf(lf._ldf)  # type: ignore[return-value]
+        return cast(LDF, cls._from_pyldf(lf._ldf))
+
+    @classmethod
+    def scan_csv(cls: type[LDF], *args: Any, **kwargs: Any) -> LDF:
+        """Lazily scan CSV and apply correct column names, dtypes, and derivations.
+
+        If any fields have ``derived_from`` specified, the given expression will be used
+        to populate the given column(s).
+
+        Args:
+            *args: All positional arguments are forwarded to ``polars.scan_csv``.
+            **kwargs: All keyword arguments are forwarded to ``polars.scan_csv``.
+
+        Returns:
+            LazyFrame[Model]: A lazyframe representing the given CSV data.
+
+        """
+        if not getattr(cls, "model", False):
+            return cast(LDF, cls._from_pyldf(pl.scan_csv(*args, **kwargs)._ldf))
+
+        args, kwargs, has_header, rename_headerless, alias_func = _prepare_csv_args(
+            cls.model, args, kwargs, is_scan=True
+        )
+        raw_lf = pl.scan_csv(*args, **kwargs)
+        if rename_headerless:
+            raw_cols = raw_lf.collect_schema().names()
+            raw_lf = raw_lf.rename(dict(zip(raw_cols, cls.model.columns)))
+        elif has_header and alias_func is not None:
+            raw_cols = raw_lf.collect_schema().names()
+            raw_lf = raw_lf.rename({col: alias_func(col) for col in raw_cols})
+
+        lf = cls.model.LazyFrame._from_pyldf(raw_lf._ldf)
+        return cast(LDF, lf.derive())
+
+    @classmethod
+    def scan_parquet(cls: type[LDF], *args: Any, **kwargs: Any) -> LDF:
+        """Lazily scan Parquet file(s) and wrap in the model-aware LazyFrame."""
+        raw_lf = pl.scan_parquet(*args, **kwargs)
+        if getattr(cls, "model", False):
+            return cast(LDF, cls.model.LazyFrame._from_pyldf(raw_lf._ldf).derive())
+        return cast(LDF, cls._from_pyldf(raw_lf._ldf))
+
+    @classmethod
+    def scan_ndjson(cls: type[LDF], *args: Any, **kwargs: Any) -> LDF:
+        """Lazily scan NDJSON file(s) and apply model dtypes and derivations."""
+        if getattr(cls, "model", False):
+            if "schema_overrides" not in kwargs and "schema" not in kwargs:
+                derived = cls.model.derived_columns
+                kwargs["schema_overrides"] = {
+                    col: dtype
+                    for col, dtype in cls.model.dtypes.items()
+                    if col not in derived
+                }
+            raw_lf = pl.scan_ndjson(*args, **kwargs)
+            return cast(LDF, cls.model.LazyFrame._from_pyldf(raw_lf._ldf).derive())
+        return cast(LDF, cls._from_pyldf(pl.scan_ndjson(*args, **kwargs)._ldf))
+
+    @classmethod
+    def scan_ipc(cls: type[LDF], *args: Any, **kwargs: Any) -> LDF:
+        """Lazily scan Arrow IPC file(s) and wrap in the model-aware LazyFrame."""
+        raw_lf = pl.scan_ipc(*args, **kwargs)
+        if getattr(cls, "model", False):
+            return cast(LDF, cls.model.LazyFrame._from_pyldf(raw_lf._ldf).derive())
+        return cast(LDF, cls._from_pyldf(raw_lf._ldf))
+
+    # --- Type annotation overrides ---
+    def filter(  # noqa: D102
+        self: LDF,
+        *predicates: Any,
+        **constraints: Any,
+    ) -> LDF:
+        return cast(LDF, super().filter(*predicates, **constraints))
+
+    def select(  # noqa: D102
+        self: LDF,
+        *exprs: IntoExpr | Iterable[IntoExpr],
+        **named_exprs: IntoExpr,
+    ) -> LDF:
+        return cast(LDF, super().select(*exprs, **named_exprs))
+
+    def with_columns(  # noqa: D102
+        self: LDF,
+        *exprs: IntoExpr | Iterable[IntoExpr],
+        **named_exprs: IntoExpr,
+    ) -> LDF:
+        return cast(LDF, super().with_columns(*exprs, **named_exprs))
+
+    def rename(  # noqa: D102
+        self: LDF,
+        mapping: Mapping[str, str] | Callable[[str], str],
+        *,
+        strict: bool = True,
+    ) -> LDF:
+        return cast(LDF, super().rename(mapping, strict=strict))
+
+    def sort(  # noqa: D102
+        self: LDF,
+        by: IntoExpr | Iterable[IntoExpr],
+        *more_by: IntoExpr,
+        descending: bool | Sequence[bool] = False,
+        nulls_last: bool | Sequence[bool] = False,
+        maintain_order: bool = False,
+        multithreaded: bool = True,
+    ) -> LDF:
+        return cast(
+            LDF,
+            super().sort(
+                by,
+                *more_by,
+                descending=descending,
+                nulls_last=nulls_last,
+                maintain_order=maintain_order,
+                multithreaded=multithreaded,
+            ),
+        )
+
+    def limit(self: LDF, n: int = 5) -> LDF:  # noqa: D102
+        return cast(LDF, super().limit(n))
+
+    def head(self: LDF, n: int = 5) -> LDF:  # noqa: D102
+        return cast(LDF, super().head(n))
+
+    def tail(self: LDF, n: int = 5) -> LDF:  # noqa: D102
+        return cast(LDF, super().tail(n))
+
+    def slice(self: LDF, offset: int, length: int | None = None) -> LDF:  # noqa: D102
+        return cast(LDF, super().slice(offset, length))
+
+    def unique(  # noqa: D102
+        self: LDF,
+        subset: Any = None,
+        *,
+        keep: Literal["first", "last", "any", "none"] = "any",
+        maintain_order: bool = False,
+    ) -> LDF:
+        return cast(
+            LDF, super().unique(subset=subset, keep=keep, maintain_order=maintain_order)
+        )
+
+    def clone(self: LDF) -> LDF:  # noqa: D102
+        return cast(LDF, super().clone())
+
+    def cache(self: LDF) -> LDF:  # noqa: D102
+        return cast(LDF, super().cache())
 
 
 class DataFrame(pl.DataFrame, Generic[ModelType]):
@@ -514,7 +1079,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             >>> casted_classes.validate()
 
         """
-        return model.DataFrame._from_pydf(self._df)
+        return cast(DataFrame[OtherModelType], model.DataFrame._from_pydf(self._df))
 
     def unalias(self: DF) -> DF:
         """Un-aliases column names using information from pydantic validation_alias.
@@ -527,7 +1092,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             DataFrame[Model]: A dataframe with columns normalized to model names.
 
         """
-        return self.lazy().unalias().collect()
+        return cast(DF, self.lazy().unalias().collect())
 
     def cast(
         self: DF, strict: bool = False, columns: Sequence[str] | None = None
@@ -570,22 +1135,26 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             └───────┴────────────┘
 
         """
-        return self.lazy().cast(strict=strict, columns=columns).collect()
+        return cast(DF, self.lazy().cast(strict=strict, columns=columns).collect())
 
     def drop(
         self: DF,
-        columns: str | Collection[str] | None = None,
+        columns: Any = None,
+        *more_columns: Any,
+        strict: bool = True,
     ) -> DF:
         """Drop one or more columns from the dataframe.
 
-        If ``name`` is not provided then all columns `not` specified by the associated
+        If ``columns`` is not provided then all columns `not` specified by the associated
         patito model, for instance set with
         :ref:`DataFrame.set_model <DataFrame.set_model>`, are dropped.
 
         Args:
-            columns: A single column string name, or list of strings, indicating
-                which columns to drop. If not specified, all columns *not*
+            columns: A single column string name, selector, or iterable of strings,
+                indicating which columns to drop. If not specified, all columns *not*
                 specified by the associated dataframe model will be dropped.
+            *more_columns: Additional column names, selectors, or iterables to drop.
+            strict: Validate that all column names exist in the current schema.
 
         Returns:
             DataFrame[Model]: New dataframe without the specified columns.
@@ -607,20 +1176,24 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             └──────────┘
 
         """
-        if columns is not None:
-            # Use super() to call polars DataFrame drop method directly
-            return self._from_pydf(super().drop(columns)._df)
-        else:
-            return self.drop(list(set(self.columns) - set(self.model.columns)))
+        if columns is None and not more_columns:
+            _require_model(self, "drop")
+            model_columns = set(self.model.columns)
+            extra = [col for col in self.columns if col not in model_columns]
+            if not extra:
+                return self
+            return cast(DF, self._from_pydf(super().drop(extra, strict=strict)._df))
+        drop_args = (columns, *more_columns) if columns is not None else more_columns
+        return cast(DF, self._from_pydf(super().drop(*drop_args, strict=strict)._df))
 
-    def validate(self, columns: Sequence[str] | None = None, **kwargs: Any):
+    def validate(self: DF, columns: Sequence[str] | None = None, **kwargs: Any) -> DF:
         """Validate the schema and content of the dataframe.
 
         You must invoke ``.set_model()`` before invoking ``.validate()`` in order
         to specify how the dataframe should be validated.
 
         Returns:
-            DataFrame[Model]: The original patito dataframe, if correctly validated.
+            DataFrame[Model]: The validated (and possibly transformed) patito dataframe.
 
         Raises:
             patito.exceptions.DataFrameValidationError: If the dataframe does not match the
@@ -660,13 +1233,8 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
               Rows with invalid values: {'oven'}. (type=value_error.rowvalue)
 
         """
-        if not hasattr(self, "model"):
-            raise TypeError(
-                f"You must invoke {self.__class__.__name__}.set_model() "
-                f"before invoking {self.__class__.__name__}.validate()."
-            )
-        self.model.validate(dataframe=self, columns=columns, **kwargs)
-        return self
+        _require_model(self, "validate")
+        return cast(DF, self.model.validate(dataframe=self, columns=columns, **kwargs))
 
     def derive(self: DF, columns: list[str] | None = None) -> DF:
         """Populate columns which have ``pt.Field(derived_from=...)`` definitions.
@@ -896,11 +1464,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             Product(product_id=2, price=20.0)
 
         """
-        if not hasattr(self, "model"):
-            raise TypeError(
-                f"You must invoke {self.__class__.__name__}.set_model() "
-                f"before invoking {self.__class__.__name__}.iter_models()."
-            )
+        _require_model(self, "iter_models")
 
         df = self.validate(drop_superfluous_columns=True) if validate_df else self
 
@@ -1010,80 +1574,9 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             # └─────┴─────┘
 
         """
-        kwargs.setdefault("schema_overrides", cls.model.dtypes)
-        has_header = kwargs.get("has_header", True)
-        rename_headerless = (
-            not has_header and "columns" not in kwargs and "new_columns" not in kwargs
+        args, kwargs, has_header, rename_headerless, alias_func = _prepare_csv_args(
+            cls.model, args, kwargs, is_scan=False
         )
-        if rename_headerless and isinstance(kwargs["schema_overrides"], Mapping):
-            col_start = 0 if _POLARS_MAJOR_VERSION >= 2 else 1
-            col_positions = {
-                name: f"column_{i + col_start}"
-                for i, name in enumerate(cls.model.columns)
-            }
-            kwargs["schema_overrides"] = {
-                col_positions.get(col, col): dtype
-                for col, dtype in kwargs["schema_overrides"].items()
-            }
-
-        alias_gen = cls.model.model_config.get("alias_generator")
-        alias_func = None
-        if alias_gen is not None:
-            if isinstance(alias_gen, AliasGenerator):
-                alias_func = alias_gen.validation_alias or alias_gen.alias
-            else:
-                alias_func = alias_gen
-
-        if (
-            has_header
-            and alias_func is not None
-            and isinstance(kwargs["schema_overrides"], Mapping)
-        ):
-            source = args[0] if args else kwargs.get("source")
-            header_kwargs = {
-                k: v
-                for k, v in kwargs.items()
-                if k
-                not in {
-                    "source",
-                    "schema_overrides",
-                    "schema",
-                    "dtypes",
-                    "n_rows",
-                    "columns",
-                    "new_columns",
-                }
-            }
-            if hasattr(source, "read"):
-                if callable(getattr(source, "seekable", None)) and source.seekable():
-                    pos = source.tell()
-                    raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
-                    source.seek(pos)
-                else:
-                    data = source.read()
-                    buf: io.BytesIO | io.StringIO = (
-                        io.BytesIO(data)
-                        if isinstance(data, (bytes, bytearray))
-                        else io.StringIO(data)
-                    )
-                    raw_cols = pl.read_csv(buf, n_rows=0, **header_kwargs).columns
-                    buf.seek(0)
-                    if args:
-                        args = (buf, *args[1:])
-                    else:
-                        kwargs["source"] = buf
-            else:
-                raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
-
-            overrides = kwargs["schema_overrides"]
-            mapped_overrides = {}
-            for raw_col in raw_cols:
-                if raw_col in overrides:
-                    mapped_overrides[raw_col] = overrides[raw_col]
-                elif (aliased := alias_func(raw_col)) in overrides:
-                    mapped_overrides[raw_col] = overrides[aliased]
-            kwargs["schema_overrides"] = mapped_overrides
-
         raw_df = pl.read_csv(*args, **kwargs)
         if rename_headerless:
             raw_df = raw_df.rename(dict(zip(raw_df.columns, cls.model.columns)))
@@ -1091,7 +1584,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             raw_df = raw_df.rename({col: alias_func(col) for col in raw_df.columns})
 
         df = cls.model.DataFrame._from_pydf(raw_df._df)
-        return df.derive()
+        return cast(DF, df.derive())
 
     # --- Type annotation overrides ---
     def filter(  # noqa: D102

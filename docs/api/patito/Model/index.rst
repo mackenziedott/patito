@@ -23,6 +23,7 @@ patito.Model
    from_row <from_row>
    iter_models <iter_models>
    join <join>
+   lazy_examples <lazy_examples>
    non_nullable_columns <non_nullable_columns>
    nullable_columns <nullable_columns>
    pandas_examples <pandas_examples>

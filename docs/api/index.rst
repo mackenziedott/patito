@@ -6,5 +6,6 @@ API Reference
    :maxdepth: 1
 
    patito/DataFrame/index
+   patito/LazyFrame/index
    patito/Model/index
    patito/Field/index

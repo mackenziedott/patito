@@ -222,6 +222,8 @@ print(repr(product))
 
 Every Patito model automatically gets a `.DataFrame` attribute, a custom data frame subclass where `.set_model()` is invoked at instantiation. With other words, `pt.DataFrame(...).set_model(Product)` is equivalent to `Product.DataFrame(...)`.
 
+Patito also provides `patito.LazyFrame` (and `Model.LazyFrame`) with matching lazy methods (`validate()`, `drop()`, `cast()`, `unalias()`, `derive()`, `fill_null(strategy="defaults")`, `get()`, `iter_models()`, `scan_csv()`, `scan_parquet()`, `scan_ndjson()`, `scan_ipc()`, `collect()`, `collect_async()`, and `as_polars()`). `validate()` supports `mode="full"` (default single-pass lazy aggregation without full materialization), `mode="schema_only"` (zero row scan), and `mode="deferred"` (runs at `.collect()` / `.sink_*()`), plus `engine="streaming"`.
+
 ## 🐍 Representing rows as classes
 
 Data frames are tailor-made for performing vectorized operations over a _set_ of objects.

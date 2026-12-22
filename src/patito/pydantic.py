@@ -15,6 +15,7 @@ from typing import (
     TypeVar,
     cast,
     get_args,
+    overload,
 )
 from zoneinfo import ZoneInfo
 
@@ -39,7 +40,7 @@ from patito._pydantic.dtypes import (
 )
 from patito._pydantic.schema import column_infos_for_model, schema_for_model
 from patito.polars import DataFrame, LazyFrame, ModelGenerator
-from patito.validators import validate
+from patito.validators import ValidationMode, validate
 
 try:
     import pandas as pd  # type: ignore
@@ -49,7 +50,7 @@ except ImportError:
     _PANDAS_AVAILABLE = False
 
 if TYPE_CHECKING:
-    import patito.polars
+    from polars._typing import EngineType
 
 
 # The generic type of a single row in given Relation.
@@ -410,6 +411,20 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         else:
             return cls.model_construct(**dataframe.to_dicts()[0])
 
+    @overload
+    @classmethod
+    def validate(
+        cls: type[ModelType],
+        dataframe: pl.LazyFrame,
+        columns: Sequence[str] | None = None,
+        allow_missing_columns: bool = False,
+        allow_superfluous_columns: bool = False,
+        drop_superfluous_columns: bool = False,
+        mode: ValidationMode = "full",
+        engine: EngineType = "auto",
+    ) -> LazyFrame[ModelType]: ...
+
+    @overload
     @classmethod
     def validate(
         cls: type[ModelType],
@@ -418,20 +433,39 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         allow_missing_columns: bool = False,
         allow_superfluous_columns: bool = False,
         drop_superfluous_columns: bool = False,
-    ) -> DataFrame[ModelType]:
-        """Validate the schema and content of the given dataframe.
+        mode: Literal["full", "schema_only"] = "full",
+        engine: EngineType = "auto",
+    ) -> DataFrame[ModelType]: ...
+
+    @classmethod
+    def validate(
+        cls: type[ModelType],
+        dataframe: pd.DataFrame | pl.DataFrame | pl.LazyFrame,
+        columns: Sequence[str] | None = None,
+        allow_missing_columns: bool = False,
+        allow_superfluous_columns: bool = False,
+        drop_superfluous_columns: bool = False,
+        mode: ValidationMode = "full",
+        engine: EngineType = "auto",
+    ) -> DataFrame[ModelType] | LazyFrame[ModelType]:
+        """Validate the schema and content of the given dataframe or lazyframe.
 
         Args:
-            dataframe: Polars DataFrame to be validated.
+            dataframe: Polars DataFrame, Polars LazyFrame, or pandas DataFrame to be
+                validated.
             columns: Optional list of columns to validate. If not provided, all columns
                 of the dataframe will be validated.
             allow_missing_columns: If True, missing columns will not be considered an error.
             allow_superfluous_columns: If True, additional columns will not be considered an error.
             drop_superfluous_columns: If True, columns not present in the model will be
                 dropped from the resulting dataframe.
+            mode: Validation mode: ``"full"`` (default), ``"schema_only"``, or
+                ``"deferred"`` (LazyFrame only).
+            engine: Execution engine forwarded to ``polars.collect_all``.
 
         Returns:
-            DataFrame: A patito DataFrame containing the validated data.
+            DataFrame[Model] | LazyFrame[Model]: A patito DataFrame or LazyFrame
+            matching the input frame type.
 
         Raises:
             patito.exceptions.DataFrameValidationError: If the given dataframe does not match
@@ -467,6 +501,23 @@ class Model(BaseModel, metaclass=ModelMetaclass):
               Rows with invalid values: {'oven'}. (type=value_error.rowvalue)
 
         """
+        if isinstance(dataframe, pl.LazyFrame):
+            validated_lf = validate(
+                dataframe=dataframe,
+                schema=cls,
+                columns=columns,
+                allow_missing_columns=allow_missing_columns,
+                allow_superfluous_columns=allow_superfluous_columns,
+                drop_superfluous_columns=drop_superfluous_columns,
+                mode=mode,
+                engine=engine,
+            )
+            return cast(
+                LazyFrame[ModelType],
+                cls.LazyFrame._from_pyldf(validated_lf._ldf),
+            )
+        if mode == "deferred":
+            raise ValueError("mode='deferred' is only supported for LazyFrame inputs.")
         validated_df = validate(
             dataframe=dataframe,
             schema=cls,
@@ -474,26 +525,32 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             allow_missing_columns=allow_missing_columns,
             allow_superfluous_columns=allow_superfluous_columns,
             drop_superfluous_columns=drop_superfluous_columns,
+            mode=mode,
+            engine=engine,
         )
-        return cls.DataFrame(validated_df)
+        return cast(DataFrame[ModelType], cls.DataFrame._from_pydf(validated_df._df))
 
     @classmethod
     def iter_models(
-        cls: type[ModelType], dataframe: pd.DataFrame | pl.DataFrame
+        cls: type[ModelType],
+        dataframe: pd.DataFrame | pl.DataFrame | pl.LazyFrame,
     ) -> ModelGenerator[ModelType]:
-        """Validate the dataframe and iterate over the rows, yielding Patito models.
+        """Validate the dataframe or lazyframe and iterate over rows as Patito models.
 
         Args:
-            dataframe: Polars or pandas DataFrame to be validated.
+            dataframe: Polars DataFrame, Polars LazyFrame, or pandas DataFrame to be
+                validated.
 
         Returns:
-            ListableIterator: An iterator of patito models over the validated data.
+            ModelGenerator: An iterator of patito models over the validated data.
 
         Raises:
             patito.exceptions.DataFrameValidationError: If the given dataframe does not match
                 the given schema.
 
         """
+        if isinstance(dataframe, pl.LazyFrame):
+            return cls.LazyFrame.from_existing(dataframe).iter_models()
         return cls.DataFrame(dataframe).iter_models()
 
     @classmethod
@@ -789,7 +846,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
         cls: type[ModelType],
         data: dict | Iterable | None = None,
         columns: Iterable[str] | None = None,
-    ) -> patito.polars.DataFrame:
+    ) -> DataFrame[ModelType]:
         """Generate polars dataframe with dummy data for all unspecified columns.
 
         This constructor accepts the same data format as polars.DataFrame.
@@ -897,7 +954,26 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             )
         else:
             df = pl.DataFrame()
-        return cls.DataFrame._from_pydf(df._df)
+        return cast(DataFrame[ModelType], cls.DataFrame._from_pydf(df._df))
+
+    @classmethod
+    def lazy_examples(
+        cls: type[ModelType],
+        data: dict | Iterable | None = None,
+        columns: Iterable[str] | None = None,
+    ) -> LazyFrame[ModelType]:
+        """Generate a Patito LazyFrame with dummy data for all unspecified columns.
+
+        Args:
+            data: Data to populate the dummy lazyframe with.
+            columns: Column names when ``data`` is provided as an iterable.
+
+        Returns:
+            LazyFrame[Model]: A lazyframe where unspecified columns are filled with
+            valid dummy data.
+
+        """
+        return cls.examples(data=data, columns=columns).lazy()
 
     @classmethod
     def join(
