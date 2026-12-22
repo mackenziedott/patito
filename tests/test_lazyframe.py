@@ -617,3 +617,463 @@ def test_lazyframe_scan_io_helpers(tmp_path: Path) -> None:
     assert type(pt.LazyFrame.scan_parquet(pq_path)) is pt.LazyFrame
     assert type(pt.LazyFrame.scan_ndjson(ndjson_path)) is pt.LazyFrame
     assert type(pt.LazyFrame.scan_ipc(ipc_path)) is pt.LazyFrame
+
+
+def test_optional_and_nested_list_enum_validation() -> None:
+    """Enum/Literal validation must not silently bypass Optional/list/nested-list wrappers."""
+
+    class Color(enum.Enum):
+        RED = "red"
+        BLUE = "blue"
+
+    class EnumCombos(pt.Model):
+        opt_list_lit: Optional[list[Literal["a", "b"]]] = None
+        list_opt_lit: list[Optional[Literal["a", "b"]]]
+        opt_list_opt_lit: Optional[list[Optional[Literal["a", "b"]]]] = None
+        opt_list_enum: Optional[list[Color]] = None
+        list_opt_enum: list[Optional[Color]]
+        nested_list_lit: list[list[Literal["x", "y"]]]
+        req_list_lit: list[Literal["a", "b"]]
+
+    valid_lf = pl.LazyFrame(
+        {
+            "opt_list_lit": [["a"], [], None],
+            "list_opt_lit": [["a", None], [], ["b"]],
+            "opt_list_opt_lit": [["a", None], [], None],
+            "opt_list_enum": [["red"], [], None],
+            "list_opt_enum": [["blue", None], [], ["red"]],
+            "nested_list_lit": [[["x", "y"], []], [], [["x"]]],
+            "req_list_lit": [["a"], ["b"], []],
+        }
+    )
+    EnumCombos.validate(valid_lf)
+
+    invalid_lf = pl.LazyFrame(
+        {
+            "opt_list_lit": [["INVALID"], None],
+            "list_opt_lit": [["INVALID", None], ["a"]],
+            "opt_list_opt_lit": [["INVALID", None], None],
+            "opt_list_enum": [["green"], None],
+            "list_opt_enum": [["green", None], ["red"]],
+            "nested_list_lit": [[["x", "BAD"]], []],
+            "req_list_lit": [["a"], ["a", None]],
+        }
+    )
+    with pytest.raises(DataFrameValidationError) as exc_info:
+        EnumCombos.validate(invalid_lf)
+    locs = {e["loc"] for e in exc_info.value.errors()}
+    assert locs == {
+        ("opt_list_lit",),
+        ("list_opt_lit",),
+        ("opt_list_opt_lit",),
+        ("opt_list_enum",),
+        ("list_opt_enum",),
+        ("nested_list_lit",),
+        ("req_list_lit",),
+    }
+
+    # Null outer list on non-nullable list[Literal] should only emit MissingValuesError,
+    # not a phantom RowValueError({None}).
+    class ReqListOnly(pt.Model):
+        tags: list[Literal["a", "b"]]
+
+    with pytest.raises(DataFrameValidationError) as outer_null_exc:
+        ReqListOnly.validate(
+            pl.LazyFrame({"tags": [["a"], None]}, schema={"tags": pl.List(pl.String)})
+        )
+    outer_errors = outer_null_exc.value.errors()
+    assert len(outer_errors) == 1
+    assert outer_errors[0]["type"] == "value_error.missingvalues"
+
+
+def test_unique_invalid_dtype_reports_dtype_error_without_crash() -> None:
+    """unique=True on an invalid-dtype column (e.g. pl.Object) must not crash."""
+
+    class UniqueObj(pt.Model):
+        id: int = pt.Field(unique=True)
+
+    obj_lf = pl.DataFrame(
+        {"id": pl.Series("id", [object(), object()], dtype=pl.Object)}
+    ).lazy()
+    with pytest.raises(DataFrameValidationError) as exc_info:
+        UniqueObj.validate(obj_lf)
+    errors = exc_info.value.errors()
+    assert len(errors) == 1
+    assert errors[0]["type"] == "type_error.columndtype"
+    assert errors[0]["loc"] == ("id",)
+
+
+def test_non_optional_struct_and_list_struct_null_no_duplicate_inner_error() -> None:
+    """Null outer Struct or null List[Struct] element should not emit duplicate inner field errors."""
+
+    class Inner(pt.Model):
+        x: int
+
+    class Outer(pt.Model):
+        inner: Inner
+        items: list[Inner]
+
+    bad_lf = pl.LazyFrame(
+        {
+            "inner": [{"x": 1}, None],
+            "items": [[{"x": 1}, None], [{"x": 2}]],
+        }
+    )
+    with pytest.raises(DataFrameValidationError) as exc_info:
+        Outer.validate(bad_lf)
+    errors = exc_info.value.errors()
+    assert {e["loc"] for e in errors} == {("inner",), ("items",)}
+    assert all(e["type"] == "value_error.missingvalues" for e in errors)
+
+
+def test_validator_edge_cases_review_fixes() -> None:
+    """Empty constraints, struct constraints, pl.all(), multi-bound dedup, columns=[], bad inputs, AliasGenerator."""
+
+    class Inner(pt.Model):
+        x: int
+
+    class EdgeModel(pt.Model):
+        a: str = pt.Field(min_length=3, pattern=r"^A\d+$")
+        b: int = pt.Field(constraints=[])
+        c: int = pt.Field(constraints=pl.all().is_not_null())
+        items: list[Inner] = pt.Field(constraints=pt.field.list.len() > 0)
+
+    # Single row violating BOTH min_length and pattern counts as 1 row
+    bad_lf = pl.LazyFrame(
+        {
+            "a": ["x"],
+            "b": [1],
+            "c": [1],
+            "items": [[]],
+        },
+        schema={
+            "a": pl.String,
+            "b": pl.Int64,
+            "c": pl.Int64,
+            "items": pl.List(pl.Struct({"x": pl.Int64})),
+        },
+    )
+    with pytest.raises(DataFrameValidationError) as exc_info:
+        EdgeModel.validate(bad_lf)
+    errs = {e["loc"]: e["msg"] for e in exc_info.value.errors()}
+    assert errs[("a",)] == "1 row with out of bound values."
+    assert "does not match custom constraints" in errs[("items",)]
+
+    # columns=[] validates 0 columns (does not fall back to all columns)
+    EdgeModel.validate(pl.LazyFrame({"unrelated": [1]}), columns=[])
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        EdgeModel.validate(
+            pl.LazyFrame({"a": ["A12"]}),
+            columns=[],
+            drop_superfluous_columns=True,
+        )
+
+    # Unsupported input raises clear TypeError
+    with pytest.raises(TypeError, match="Expected a polars DataFrame"):
+        validate(pl.Series("a", [1]), EdgeModel)  # type: ignore[arg-type]
+
+    # AliasGenerator with only serialization_alias should be a no-op (not AssertionError)
+    class SerOnlyAlias(pt.Model):
+        model_config = ConfigDict(
+            alias_generator=AliasGenerator(serialization_alias=str.upper)
+        )
+        a: int
+
+    SerOnlyAlias.validate(pl.LazyFrame({"a": [1]}))
+
+    # Deferred mode freezes columns list before .collect()
+    cols = ["a"]
+    deferred = EdgeModel.validate(
+        pl.LazyFrame({"a": ["A12"], "b": [1], "c": [1], "items": [[{"x": 1}]]}),
+        columns=cols,
+        allow_missing_columns=True,
+        allow_superfluous_columns=True,
+        mode="deferred",
+    )
+    cols.append("items")
+    assert deferred.collect().height == 1
+
+
+def test_clear_and_filter_false_preserve_model_subclass() -> None:
+    """clear() and filter(False) must preserve Patito LazyFrame/DataFrame subclass and .model."""
+
+    class Item(pt.Model):
+        a: int
+
+    lf = Item.LazyFrame({"a": [1, 2]})
+    cleared = lf.clear()
+    assert isinstance(cleared, Item.LazyFrame)
+    assert cleared.model is Item
+    assert isinstance(cleared.collect(), Item.DataFrame)
+
+    lf_empty = lf.filter(False)
+    assert isinstance(lf_empty, Item.LazyFrame)
+    assert lf_empty.model is Item
+    lf_empty.validate()
+
+    df = Item.DataFrame({"a": [1, 2]})
+    df_empty = df.filter(False)
+    assert isinstance(df_empty, Item.DataFrame)
+    assert df_empty.model is Item
+    df_empty.validate()
+
+
+def test_collect_background_cancel_concurrent_async_and_gevent_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Typed background cancel, eager collect_async scheduling, and gevent wrapper."""
+
+    class Item(pt.Model):
+        a: int
+
+    lf = Item.LazyFrame({"a": [1, 2, 3]})
+
+    # Overloaded background=True requires no type: ignore
+    ipq = lf.collect(background=True)
+    assert isinstance(ipq.fetch_blocking(), Item.DataFrame)
+    ipq_cancel = lf.collect(background=True)
+    ipq_cancel.cancel()
+
+    # Verify collect_async schedules eagerly BEFORE await
+    scheduled: list[str] = []
+
+    class _FakeFuture:
+        def __await__(self):
+            async def _val() -> pl.DataFrame:
+                return pl.DataFrame({"a": [1]})
+
+            return _val().__await__()
+
+    def _fake_collect_async(self, *, gevent: bool = False, **kwargs):  # type: ignore[no-untyped-def]
+        if gevent:
+
+            class _FakeGevent:
+                result = "sentinel_result"
+
+                def get(
+                    self, block: bool = True, timeout: float | None = None
+                ) -> pl.DataFrame:
+                    return pl.DataFrame({"a": [42]})
+
+            return _FakeGevent()
+        scheduled.append("started")
+        return _FakeFuture()
+
+    monkeypatch.setattr(pl.LazyFrame, "collect_async", _fake_collect_async)
+    coro1 = lf.collect_async()
+    coro2 = lf.collect_async()
+    assert scheduled == ["started", "started"]
+
+    async def _await_both() -> tuple[pt.DataFrame[Item], pt.DataFrame[Item]]:
+        return await coro1, await coro2
+
+    r1, r2 = asyncio.run(_await_both())
+    assert isinstance(r1, Item.DataFrame) and isinstance(r2, Item.DataFrame)
+
+    gevent_res = lf.collect_async(gevent=True)
+    assert gevent_res.result == "sentinel_result"
+    got = gevent_res.get()
+    assert isinstance(got, Item.DataFrame)
+    assert got.to_dicts() == [{"a": 42}]
+
+
+def test_lazyframe_cast_nested_and_list_struct_and_noop() -> None:
+    """cast(strict=False) aligns nested structs and list[Struct], and skips no-op casts."""
+
+    class Leaf(pt.Model):
+        k: int
+        opt: Optional[str] = None
+
+    class Outer(pt.Model):
+        leaf: Leaf
+        leaves: list[Leaf]
+
+    lf = Outer.LazyFrame(
+        {
+            "leaf": [{"k": 1}, None],
+            "leaves": [[{"k": 2}], []],
+        }
+    )
+    casted = lf.cast(strict=False)
+    assert casted.collect_schema() == pl.Schema(Outer.dtypes)
+    assert casted.collect().to_dicts() == [
+        {"leaf": {"k": 1, "opt": None}, "leaves": [{"k": 2, "opt": None}]},
+        {"leaf": None, "leaves": []},
+    ]
+    # Second cast with matching schema is a no-op returning self
+    assert casted.cast(strict=False) is casted
+
+
+def test_lazyframe_derive_chains_self_ref_cycle_and_missing() -> None:
+    """derive() handles chained str derived_from, self-ref, cycles, and unknown columns."""
+
+    class Chained(pt.Model):
+        a: int
+        c: int = pt.Field(derived_from="b")
+        b: int = pt.Field(derived_from=2 * pl.col("a"))
+
+    res = Chained.LazyFrame({"a": [3]}).derive(columns=["c"]).collect()
+    assert res.to_dicts() == [{"a": 3, "c": 6}]
+
+    class SelfRef(pt.Model):
+        a: int = pt.Field(derived_from=pl.col("a") * 2)
+
+    assert SelfRef.LazyFrame({"a": [4]}).derive().collect().to_dicts() == [{"a": 8}]
+
+    class Cyclic(pt.Model):
+        x: int = pt.Field(derived_from=pl.col("y") + 1)
+        y: int = pt.Field(derived_from=pl.col("x") + 1)
+
+    with pytest.raises(ValueError, match="Circular derived_from"):
+        Cyclic.LazyFrame({"z": [1]}).derive()
+
+    # Non-existent requested column is ignored safely
+    assert Chained.LazyFrame({"a": [3]}).derive(
+        columns=["does_not_exist"]
+    ).collect().columns == ["a"]
+
+
+def test_lazyframe_iter_models_single_scan() -> None:
+    """LazyFrame.iter_models() should scan the lazy plan only once."""
+
+    class Item(pt.Model):
+        a: int
+
+    scan_count = 0
+
+    def _counting_pass(df: pl.DataFrame) -> pl.DataFrame:
+        nonlocal scan_count
+        scan_count += 1
+        return df
+
+    lf = Item.LazyFrame(
+        pl.LazyFrame({"a": [1, 2]}).map_batches(
+            _counting_pass,
+            schema={"a": pl.Int64},
+            predicate_pushdown=False,
+            projection_pushdown=False,
+            slice_pushdown=False,
+            streamable=False,
+        )
+    )
+    assert lf.iter_models().to_list() == [Item(a=1), Item(a=2)]
+    assert scan_count == 1
+
+
+def test_lazyframe_unalias_alias_path_and_choices_and_missing_non_aliased() -> None:
+    """LazyFrame.unalias() supports AliasPath/AliasChoices and tolerates missing allow_missing fields."""
+    from pydantic import AliasChoices, AliasPath
+
+    class Aliased(pt.Model):
+        first: str = pt.Field(validation_alias=AliasPath("names", 0))
+        second: str = pt.Field(
+            validation_alias=AliasChoices("sec", AliasPath("names", 1))
+        )
+        optional_missing: Optional[str] = pt.Field(default=None, allow_missing=True)
+
+    lf = Aliased.LazyFrame({"names": [["Alice", "Bob"]]})
+    res = lf.unalias().collect()
+    assert res.to_dicts() == [{"first": "Alice", "second": "Bob"}]
+
+
+def test_csv_and_ndjson_review_fixes(tmp_path: Path) -> None:
+    """Headerless derived CSVs, schema=/dtypes= respect, list[BytesIO], scan_ndjson alias_generator, zero-derived scan_parquet."""
+
+    class DerivedMiddle(pt.Model):
+        a: str
+        double_b: int = pt.Field(derived_from=2 * pl.col("b"))
+        b: int
+
+    # Headerless CSV with middle derived field AND extra trailing column
+    mid_csv = tmp_path / "mid.csv"
+    mid_csv.write_text("hello,3,extra\n")
+    lf_mid = DerivedMiddle.LazyFrame.scan_csv(mid_csv, has_header=False)
+    assert lf_mid.collect().to_dicts() == [
+        {
+            "a": "hello",
+            "double_b": 6,
+            "b": 3,
+            "column_3"
+            if int(pl.__version__.split(".")[0]) < 2
+            else "column_2": "extra",
+        }
+    ]
+    df_mid = DerivedMiddle.DataFrame.read_csv(mid_csv, has_header=False)
+    assert df_mid["b"].to_list() == [3] and df_mid["double_b"].to_list() == [6]
+
+    # Explicit schema= must not be clobbered by default schema_overrides
+    class Simple(pt.Model):
+        a: int
+        b: str
+
+    simple_csv = tmp_path / "simple.csv"
+    simple_csv.write_text("a,b\n1,x\n")
+    lf_schema = Simple.LazyFrame.scan_csv(
+        simple_csv, schema={"a": pl.Int32, "b": pl.String}
+    )
+    assert lf_schema.collect_schema() == pl.Schema({"a": pl.Int32, "b": pl.String})
+
+    # list[BytesIO] with alias_generator must rewind streams cleanly
+    class Aliased(pt.Model):
+        model_config = ConfigDict(alias_generator=str.upper)
+        A: str
+        B: int
+
+    bufs = [io.BytesIO(b"a,b\n1,2\n"), io.BytesIO(b"a,b\n3,4\n")]
+    lf_bufs = Aliased.LazyFrame.scan_csv(bufs)
+    assert lf_bufs.collect().to_dicts() == [{"A": "1", "B": 2}, {"A": "3", "B": 4}]
+
+    # scan_ndjson applies alias_generator
+    ndjson_path = tmp_path / "aliased.ndjson"
+    ndjson_path.write_text('{"a": "1", "b": 2}\n')
+    lf_ndjson = Aliased.LazyFrame.scan_ndjson(ndjson_path)
+    assert lf_ndjson.collect().to_dicts() == [{"A": "1", "B": 2}]
+
+    # Zero-derived scan_parquet does not crash at plan creation even for missing file
+    # (confirming no eager collect_schema() / derive() is executed).
+    missing_pq = tmp_path / "nonexistent.parquet"
+    lf_unscanned = Simple.LazyFrame.scan_parquet(missing_pq)
+    assert isinstance(lf_unscanned, Simple.LazyFrame)
+
+
+def test_dataframe_unmodeled_guards_and_drop_none_error(tmp_path: Path) -> None:
+    """DataFrame guards name DataFrame (not LazyFrame), unmodeled read_csv works, and drop(None, col) raises."""
+    df = pt.DataFrame({"a": [1, None]})
+    for fn in (
+        lambda: df.cast(),
+        lambda: df.derive(),
+        lambda: df.unalias(),
+        lambda: df.fill_null(strategy="defaults"),
+        lambda: df.validate(),
+        lambda: df.drop(),
+    ):
+        with pytest.raises(TypeError, match="DataFrame.set_model"):
+            fn()
+
+    with pytest.raises(TypeError, match="cannot be None"):
+        pt.LazyFrame({"a": [1]}).drop(None, "a")
+    with pytest.raises(TypeError, match="cannot be None"):
+        pt.DataFrame({"a": [1]}).drop(None, "a")
+
+    csv_path = tmp_path / "raw.csv"
+    csv_path.write_text("a\n1\n")
+    raw_df = pt.DataFrame.read_csv(csv_path)
+    assert type(raw_df) is pt.DataFrame
+    assert raw_df.to_dicts() == [{"a": 1}]
+
+
+def test_lazyframe_polars_v2_height_kwarg() -> None:
+    """LazyFrame.__init__ forwards Polars 2.x-only kwargs such as height=."""
+    if int(pl.__version__.split(".")[0]) < 2:
+        pytest.skip("height= kwarg requires Polars 2.x")
+
+    import warnings
+
+    class Item(pt.Model):
+        a: int
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lf = Item.LazyFrame(height=3)
+    assert isinstance(lf, Item.LazyFrame)
+    assert lf.collect().height == 3

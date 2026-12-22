@@ -516,8 +516,6 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                 LazyFrame[ModelType],
                 cls.LazyFrame._from_pyldf(validated_lf._ldf),
             )
-        if mode == "deferred":
-            raise ValueError("mode='deferred' is only supported for LazyFrame inputs.")
         validated_df = validate(
             dataframe=dataframe,
             schema=cls,
@@ -525,7 +523,7 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             allow_missing_columns=allow_missing_columns,
             allow_superfluous_columns=allow_superfluous_columns,
             drop_superfluous_columns=drop_superfluous_columns,
-            mode=mode,
+            mode=cast(Any, mode),
             engine=engine,
         )
         return cast(DataFrame[ModelType], cls.DataFrame._from_pydf(validated_df._df))
